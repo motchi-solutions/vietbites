@@ -54,6 +54,14 @@ export const metadata: Metadata = {
   },
 };
 
+/* Site name for Google results: the short brand shown above the title. */
+const websiteJsonLd = {
+  "@context": "https://schema.org",
+  "@type": "WebSite",
+  name: site.name,
+  url: site.url,
+};
+
 /* Business details for search engines (schema.org Restaurant). */
 const restaurantJsonLd = {
   "@context": "https://schema.org",
@@ -92,6 +100,7 @@ export default function RootLayout({
             <Footer />
 
             <JsonLd data={restaurantJsonLd} />
+            <JsonLd data={websiteJsonLd} />
             {analyticsEnabled() && <SiteAnalytics />}
         </body>
     </html>
