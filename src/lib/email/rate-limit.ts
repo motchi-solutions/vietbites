@@ -2,11 +2,12 @@
 // Uses the Vercel-connected Upstash Redis store (KV_REST_API_URL and
 // KV_REST_API_TOKEN) when configured, so limits hold across serverless
 // instances. Falls back to in-memory limits locally or if Redis fails.
-// Keys are SHA-256 hashes under "vietbites:contact:", so no raw IP or email
-// is stored. Exports: consumeIp, consumeEmail, consumeBurst, isDuplicate,
-// setDuplicate, hasQuotaError.
+// Keys are keyed hashes (HMAC-SHA256 with CONTACT_HASH_SALT) under
+// "vietbites:contact:", so no raw IP or email is stored and the keys cannot be
+// reversed by trying every IP. Exports: consumeIp, consumeEmail, consumeBurst,
+// isDuplicate, setDuplicate, hasQuotaError.
 
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 
 type ConsumeResult =
     | { ok: true; remaining: number; resetAt: number }
@@ -41,9 +42,27 @@ async function redis(command: (string | number)[]): Promise<unknown> {
     return body.result;
 }
 
+let warned = false;
+
+/** HMAC-SHA256 when CONTACT_HASH_SALT (32+ characters) is set. Without it the
+    old unkeyed SHA-256 is used so the form keeps working until the variable
+    is set in Vercel; production logs one warning in that case. */
+function fingerprint(id: string): string {
+    const salt = process.env.CONTACT_HASH_SALT?.trim();
+    if (salt && salt.length >= 32) {
+        return createHmac("sha256", salt).update(id).digest("hex");
+    }
+    if (process.env.NODE_ENV === "production" && !warned) {
+        warned = true;
+        console.warn(
+            "CONTACT_HASH_SALT is not set or is shorter than 32 characters; rate-limit keys use an unkeyed hash.",
+        );
+    }
+    return createHash("sha256").update(id).digest("hex");
+}
+
 function redisKey(kind: string, id: string) {
-    const hash = createHash("sha256").update(id).digest("hex").slice(0, 32);
-    return `vietbites:contact:${kind}:${hash}`;
+    return `vietbites:contact:${kind}:${fingerprint(id).slice(0, 32)}`;
 }
 
 // Atomic fixed window: count this attempt and return [count, ms left].
