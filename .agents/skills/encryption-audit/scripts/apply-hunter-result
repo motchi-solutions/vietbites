@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Apply one hunter's result to the coverage ledger. Python 3.7+ standard library only. No network.
+
+Usage: apply-hunter-result <coverage-ledger.json> <hunter-result.json> --agent <agent-id> --out <audit-out-dir>
+Run by the parent only. For each unit in the result it checks the unit against the state rules and, if valid, writes it
+into the ledger (status covered, candidate or blocked). A unit that fails stays `planned` and is reported. Candidates
+are merged into <out>/candidates.json by fingerprint. `uncovered` entries become new planned units. A local check's
+artifact must already exist as a regular file (not a link) under <out>/agents/<agent>/artifacts/.
+Exit codes: 0 all units applied, 1 some units rejected, 2 cannot read inputs.
+"""
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ledger_lib as L  # noqa: E402
+
+
+def artifact_exists(out, art):
+    p = os.path.join(out, *art.split("/"))
+    return os.path.isfile(p) and not os.path.islink(p)
+
+
+def main(argv):
+    if len(argv) < 2 or argv[0].startswith("-"):
+        print(__doc__.strip())
+        return 2
+    lp, rp, rest = argv[0], argv[1], argv[2:]
+    agent = out = None
+    while rest:
+        a = rest.pop(0)
+        if a == "--agent" and rest:
+            agent = rest.pop(0)
+        elif a == "--out" and rest:
+            out = rest.pop(0)
+        else:
+            print("unknown argument: %s" % a)
+            return 2
+    if not L.valid_agent_id(agent) or not out:
+        print("need --agent (lowercase id) and --out")
+        return 2
+    ledger, e1 = L.load_json(lp, "ledger")
+    res, e2 = L.load_json(rp, "result")
+    if e1 or e2 or not isinstance(ledger, list) or not isinstance(res, dict):
+        print(e1 or e2 or "ledger must be a list and the result an object")
+        return 2
+    by_id = {u["coverage_id"]: u for u in ledger if isinstance(u, dict)}
+    cands = {c.get("fingerprint"): c for c in res.get("candidates", []) if isinstance(c, dict)}
+    seen, rejected, applied = set(), [], 0
+    for ru in res.get("units", []):
+        cid = ru.get("coverage_id") if isinstance(ru, dict) else None
+        problems = []
+        if cid in seen:
+            problems.append("appears twice in the result")
+        seen.add(cid)
+        u = by_id.get(cid)
+        if u is None:
+            rejected.append((cid, ["not a unit in the ledger"]))
+            continue
+        if u["status"] not in ("planned", "in_progress"):
+            problems.append("is already %s (reassign through the critic, which archives it first)" % u["status"])
+        disp = ru.get("disposition")
+        if disp not in ("covered", "candidate", "blocked"):
+            problems.append("disposition must be covered, candidate or blocked")
+        checks = ru.get("checks") if isinstance(ru.get("checks"), list) else []
+        union = []
+        for c in checks:
+            if isinstance(c, dict) and isinstance(c.get("reviewed_paths"), list):
+                for p in c["reviewed_paths"]:
+                    if p not in union:
+                        union.append(p)
+            if isinstance(c, dict) and c.get("method") == "local" and isinstance(c.get("artifact"), str) \
+                    and L.artifact_ok(c["artifact"], c.get("agent_id")) and not artifact_exists(out, c["artifact"]):
+                problems.append("artifact %s is not a promoted regular file" % c["artifact"])
+        fps = [f for f in ru.get("candidate_fingerprints", [])] if isinstance(ru.get("candidate_fingerprints"), list) else []
+        for f in fps:
+            if f not in cands:
+                problems.append("candidate %s has no entry in candidates" % f)
+        new = dict(u)
+        new.update(status=disp, agent_id=agent, reviewed_paths=union, checks=checks, result_fingerprints=fps,
+                   unresolved=ru.get("unresolved", []) if isinstance(ru.get("unresolved"), list) else [])
+        err = L.Errors()
+        L.validate_unit(new, 0, err)
+        problems += err.lines()
+        if problems:
+            rejected.append((cid, problems))
+            continue
+        u.clear()
+        u.update(new)
+        applied += 1
+    for cid in sorted(set(by_id) - seen):
+        pass  # units not in this result are untouched
+    for ent in res.get("uncovered", []):
+        refs = {"subsystem": ent.get("subsystem"), "attack_class": ent.get("attack_class")}
+        if L.ref_problem(refs["subsystem"]) or refs["attack_class"] not in L.CLASSES or not ent.get("reason") \
+                or not all(L.safe_rel_path(p) for p in ent.get("starting_paths", [])) or not ent.get("starting_paths"):
+            rejected.append((str(refs), ["uncovered entry is not valid"]))
+            continue
+        cid = L.coverage_id(refs)
+        if cid not in by_id:
+            nu = {"coverage_id": cid, "canonical_refs": refs, "starting_paths": ent["starting_paths"], "status": "planned", "agent_id": None,
+                  "reviewed_paths": [], "checks": [], "result_fingerprints": [], "unresolved": [], "wave": 1, "attempts": [], "prior_status": "new"}
+            ledger.append(nu)
+            by_id[cid] = nu
+    ledger.sort(key=lambda u: u["coverage_id"])
+    for u in ledger:
+        if u["coverage_id"] in seen and res.get("hardening"):
+            u.setdefault("hardening", [])
+            for h in res["hardening"]:
+                if isinstance(h, str) and h not in u["hardening"]:
+                    u["hardening"].append(h)
+    with open(lp, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(ledger, fh, indent=2)
+        fh.write("\n")
+    cp = os.path.join(out, "candidates.json")
+    merged = {}
+    if os.path.isfile(cp):
+        old, _ = L.load_json(cp, "candidates")
+        merged = {c.get("fingerprint"): c for c in (old if isinstance(old, list) else [])}
+    for fp, c in cands.items():
+        if any(fp in (u["result_fingerprints"]) for u in ledger):
+            merged[fp] = c
+    with open(cp, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump([merged[k] for k in sorted(merged, key=str)], fh, indent=2)
+        fh.write("\n")
+    for cid, probs in rejected:
+        print("REJECTED %s" % cid)
+        for p in probs:
+            print("  - %s" % p)
+    print("applied %d unit(s), rejected %d" % (applied, len(rejected)))
+    return 1 if rejected else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

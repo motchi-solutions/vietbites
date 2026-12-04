@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Step 0 of `--migrate --live`: find out what the live setup could involve, before any live action.
+
+Usage: discover-live <repo> [--out FILE] [--versions]
+
+Python 3.7+ standard library only. No network. It never opens a file in the repo: it reads file NAMES only
+(secret-looking names are counted, never listed). It does not read the environment, credentials, profiles or cloud
+config. By default it also runs nothing: it only checks which command-line tools are on the PATH.
+With --versions it runs `<tool> --version` for the tools it found, with a minimal environment and a time limit.
+A tool's own version command may contact its vendor (for example an update check). The script turns off the known
+update and telemetry switches, but cannot promise it for every tool, so --versions is opt-in and needs the user's yes.
+
+It prints JSON: the tools found and missing, the infrastructure-as-code it saw, which tool each needs, and a list of
+read-only checks the agent may PROPOSE. This script never runs those checks: each one needs the user's yes first.
+Exit codes: 0 done, 2 error.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from secret_names import is_secret_name  # noqa: E402
+
+TOOLS = ("terraform", "tofu", "terragrunt", "aws", "gcloud", "az", "kubectl", "helm", "cdk", "pulumi", "vault", "openssl", "git")
+VERSION_ARGS = {"terraform": ["version"], "tofu": ["version"], "terragrunt": ["--version"], "kubectl": ["version", "--client"],
+                "helm": ["version", "--short"], "pulumi": ["version"], "vault": ["version"], "openssl": ["version"]}
+SKIP_DIRS = {".git", "node_modules", "vendor", ".terraform", ".venv", "venv", "__pycache__", ".next", ".nuxt", "dist", "build",
+             "target", ".encryption-audit"}
+MAX_FILES = 200000
+
+# file name (lowercase) or suffix -> (kind, tools it needs)
+BY_NAME = {
+    "cdk.json": ("aws-cdk", ["cdk", "aws"]),
+    "serverless.yml": ("serverless", ["aws"]), "serverless.yaml": ("serverless", ["aws"]),
+    "samconfig.toml": ("aws-sam", ["aws"]),
+    "pulumi.yaml": ("pulumi", ["pulumi"]),
+    "chart.yaml": ("helm", ["helm", "kubectl"]),
+    "kustomization.yaml": ("kubernetes", ["kubectl"]), "kustomization.yml": ("kubernetes", ["kubectl"]),
+    "terragrunt.hcl": ("terragrunt", ["terragrunt", "terraform"]),
+    ".terraform.lock.hcl": ("terraform", ["terraform"]),
+    "wrangler.toml": ("cloudflare-workers", []),
+    "vercel.json": ("vercel", []),
+    "fly.toml": ("fly", []),
+}
+BY_SUFFIX = {".tf": ("terraform", ["terraform"]), ".tf.json": ("terraform", ["terraform"]),
+             ".tftest.hcl": ("terraform", ["terraform"])}
+
+# Read-only commands the agent may propose. They use credentials the user already set up, so each needs a yes.
+PROPOSED_CHECKS = {
+    "aws": ["aws sts get-caller-identity"],
+    "gcloud": ["gcloud config list"],
+    "az": ["az account show"],
+    "kubectl": ["kubectl config current-context"],
+    "terraform": ["terraform workspace show"],
+    "vault": ["vault status"],
+}
+ASK_THE_USER = [
+    "Which environment is in scope (for example staging or production)? Never guess. Production only if named.",
+    "Which account, project, subscription or profile should be used? Name it; do not rely on the default.",
+    "Which of these read-only checks may be run, one by one?",
+    "Should infrastructure-as-code be compared with what is deployed (read-only), or only the code be changed?",
+]
+
+
+def classify(name):
+    low = name.lower()
+    if low in BY_NAME:
+        return BY_NAME[low]
+    for suf, v in BY_SUFFIX.items():
+        if low.endswith(suf):
+            return v
+    return None
+
+
+def walk(root):
+    kinds, secret_names, count, truncated = {}, 0, 0, False
+    for d, dirs, names in os.walk(root):
+        dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not os.path.islink(os.path.join(d, x)))
+        for n in sorted(names):
+            count += 1
+            if count > MAX_FILES:
+                truncated = True
+                return kinds, secret_names, truncated
+            rel = os.path.relpath(os.path.join(d, n), root).replace(os.sep, "/")
+            if is_secret_name(rel):
+                secret_names += 1
+                continue
+            c = classify(n)
+            if c:
+                k = kinds.setdefault(c[0], {"needs": c[1], "folders": set()})
+                k["folders"].add(os.path.dirname(rel) or ".")
+    return kinds, secret_names, truncated
+
+
+def tool_versions(found):
+    env = {"PATH": os.environ.get("PATH", ""), "LANG": "C", "NO_COLOR": "1", "CHECKPOINT_DISABLE": "1", "AWS_PAGER": "",
+           "PULUMI_SKIP_UPDATE_CHECK": "true", "AZURE_CORE_COLLECT_TELEMETRY": "false", "DO_NOT_TRACK": "1"}
+    out = {}
+    for t, path in found.items():
+        args = [path] + VERSION_ARGS.get(t, ["--version"])
+        try:
+            p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15, env=env, stdin=subprocess.DEVNULL)
+            lines = p.stdout.decode("utf-8", "replace").strip().split("\n")
+            out[t] = lines[0][:120] if lines and lines[0] else "no version text"
+        except (OSError, subprocess.SubprocessError):
+            out[t] = "could not run"
+    return out
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="discover what a live migration could touch (reads file names only)")
+    ap.add_argument("repo")
+    ap.add_argument("--out", default=None, help="write the JSON here instead of printing it")
+    ap.add_argument("--versions", action="store_true", help="also run `<tool> --version` for the tools found")
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:
+        return 2 if e.code else 0
+    if not os.path.isdir(a.repo):
+        print("error: folder not found: %s" % a.repo, file=sys.stderr)
+        return 2
+    root = os.path.abspath(a.repo)
+    found = {t: shutil.which(t) for t in TOOLS}
+    found = {t: p for t, p in found.items() if p}
+    kinds, secret_names, truncated = walk(root)
+    iac = [{"kind": k, "folders": sorted(v["folders"])[:20], "needs": v["needs"],
+            "missing_tools": [t for t in v["needs"] if t not in found]} for k, v in sorted(kinds.items())]
+    needed = sorted({t for v in kinds.values() for t in v["needs"]})
+    doc = {
+        "tool": "discover-live", "repo": root, "reads_file_contents": False, "runs_commands": bool(a.versions),
+        "tools_found": sorted(found), "tools_missing_that_the_repo_needs": [t for t in needed if t not in found],
+        "infrastructure_as_code": iac, "secret_looking_names_not_listed": secret_names,
+        "scan_truncated": truncated,
+        "proposed_read_only_checks": [{"tool": t, "command": c, "needs_user_yes": True}
+                                      for t in sorted(found) for c in PROPOSED_CHECKS.get(t, [])],
+        "ask_the_user": ASK_THE_USER,
+        "note": "Nothing was run except the optional version check. Do not run the proposed checks without a yes for each one.",
+    }
+    if a.versions:
+        doc["versions"] = tool_versions(found)
+    text = json.dumps(doc, indent=2) + "\n"
+    if a.out:
+        os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+        with open(a.out, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

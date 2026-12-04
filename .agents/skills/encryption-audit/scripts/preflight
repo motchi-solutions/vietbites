@@ -1,0 +1,55 @@
+#!/bin/sh
+# encryption-audit preflight. READ-ONLY. It changes nothing and needs no network.
+# Usage: preflight <mode> [folder] [outdir]
+#   mode is: scan, report, test, plan, guided, auto or live
+#   outdir is the audit output folder (default .encryption-audit). Files inside it do not count as changes.
+# Exit codes: 0 = ready, 2 = not a git repository, 3 = working tree not clean
+# For modes that edit files, the agent must stop and ask the user unless the exit code is 0.
+mode="${1:-scan}"
+dir="${2:-.}"
+out="${3:-.encryption-audit}"
+cd "$dir" || { echo "preflight: cannot open folder"; exit 2; }
+
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "git: not a git repository"
+  exit 2
+fi
+
+branch="$(git symbolic-ref --short -q HEAD || echo 'DETACHED')"
+dirty="$(git status --porcelain -- . ":(exclude)${out}" | wc -l | tr -d ' ')"
+stamp="$(date +%Y%m%d)"
+audit_branch="encryption-audit/${stamp}-${mode}"
+
+echo "git: repository ok"
+echo "branch: ${branch}"
+echo "changed-files: ${dirty}"
+echo "proposed-audit-branch: ${audit_branch}"
+
+case "$branch" in
+  main|master|trunk|develop|release/*|DETACHED) echo "protected-or-detached: yes (create the audit branch from this HEAD; never commit here)";;
+  encryption-audit/*) echo "protected-or-detached: no (already on an audit branch)";;
+  *) echo "protected-or-detached: no";;
+esac
+
+if git show-ref --verify --quiet "refs/heads/${audit_branch}"; then
+  echo "audit-branch-exists: yes (pick a new name, add a suffix such as -2)"
+else
+  echo "audit-branch-exists: no"
+fi
+
+echo "remotes: $(git remote | wc -l | tr -d ' ') (the skill never pushes)"
+if [ -d "$(git rev-parse --git-path hooks)" ] && ls "$(git rev-parse --git-path hooks)" 2>/dev/null | grep -qv '\.sample$'; then
+  echo "hooks: present (they will run on commit; never bypass them)"
+else
+  echo "hooks: none"
+fi
+
+case "$mode" in
+  guided|auto|live)
+    if [ "$dirty" != "0" ]; then
+      echo "RESULT: working tree is not clean. Stop and ask the user. Do not stash, reset or discard anything."
+      exit 3
+    fi;;
+esac
+echo "RESULT: ready"
+exit 0

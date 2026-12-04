@@ -19,6 +19,13 @@
       "skillPath": "design-systems-frontend-architecture/SKILL.md",
       "computedHash": "7c9efa94af5ab8c50bdfb92928eb038f8176c7f3f1c8a8f47770bfa7000e7198"
     },
+    "encryption-audit": {
+      "source": "motchi-solutions/encryption-audit",
+      "sourceType": "github",
+      "skillPath": "skills/encryption-audit/SKILL.md",
+      "commit": "16173906ed25bc70c056db35e0828750a9275c3c7cd43bf52e6577f239992c45",
+      "computedHash": ""
+    },
     "frontend-design": {
       "source": "anthropics/skills",
       "sourceType": "github",

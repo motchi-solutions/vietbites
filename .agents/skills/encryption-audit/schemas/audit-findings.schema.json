@@ -1,0 +1,501 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/encryption-audit/audit-findings.schema.json",
+  "title": "encryption-audit full-audit records",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "run",
+    "records"
+  ],
+  "description": "Semantic rules the schema cannot express (trace order, severity not above impact, local artifact paths, sorting) are enforced by scripts/validate-audit-findings.",
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "run": {
+      "type": "object",
+      "required": [
+        "profile",
+        "scope_paths",
+        "run_status"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile": {
+          "enum": [
+            "quick",
+            "standard",
+            "deep"
+          ]
+        },
+        "scope_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "budget": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "run_status": {
+          "enum": [
+            "in_progress",
+            "complete",
+            "incomplete"
+          ]
+        },
+        "incomplete_reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "independence_reduced": {
+          "type": "boolean"
+        }
+      }
+    },
+    "records": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/$defs/confirmed"
+          },
+          {
+            "$ref": "#/$defs/needs_validation"
+          },
+          {
+            "$ref": "#/$defs/rejected"
+          }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "confirmed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "verdict",
+        "fingerprint",
+        "title",
+        "description",
+        "attack_class",
+        "trace",
+        "evidence",
+        "root_cause",
+        "intended_behavior",
+        "protected_asset",
+        "attacker",
+        "conditions",
+        "execution",
+        "observed_result",
+        "severity",
+        "remediation",
+        "confidence"
+      ],
+      "properties": {
+        "fingerprint": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attack_class": {
+          "type": "string",
+          "pattern": "^C-[0-9]{2}$"
+        },
+        "trace": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "role",
+              "path",
+              "line",
+              "note"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "role": {
+                "enum": [
+                  "entrypoint",
+                  "propagation",
+                  "sink"
+                ]
+              },
+              "path": {
+                "type": "string",
+                "minLength": 1
+              },
+              "line": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "note": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "evidence": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scan_fingerprints": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{12}$"
+          }
+        },
+        "hardening": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "verdict": {
+          "const": "confirmed"
+        },
+        "root_cause": {
+          "type": "string",
+          "minLength": 1
+        },
+        "intended_behavior": {
+          "type": "string",
+          "minLength": 1
+        },
+        "protected_asset": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attacker": {
+          "type": "string",
+          "minLength": 1
+        },
+        "conditions": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "execution": {
+          "type": "object",
+          "required": [
+            "method",
+            "description"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "method": {
+              "enum": [
+                "source",
+                "local"
+              ]
+            },
+            "description": {
+              "type": "string",
+              "minLength": 1
+            },
+            "agent_id": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+            },
+            "artifact": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "observed_result": {
+          "type": "string",
+          "minLength": 1
+        },
+        "severity": {
+          "type": "object",
+          "required": [
+            "likelihood",
+            "impact",
+            "overall"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "likelihood": {
+              "enum": [
+                "low",
+                "medium",
+                "high"
+              ]
+            },
+            "impact": {
+              "enum": [
+                "low",
+                "medium",
+                "high"
+              ]
+            },
+            "overall": {
+              "enum": [
+                "informational",
+                "low",
+                "medium",
+                "high",
+                "critical"
+              ]
+            }
+          }
+        },
+        "remediation": {
+          "type": "string",
+          "minLength": 1
+        },
+        "confidence": {
+          "enum": [
+            "High",
+            "Medium"
+          ]
+        }
+      }
+    },
+    "needs_validation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "verdict",
+        "fingerprint",
+        "title",
+        "description",
+        "attack_class",
+        "trace",
+        "evidence",
+        "claimed_root_cause",
+        "blockers",
+        "validation_plan"
+      ],
+      "properties": {
+        "fingerprint": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attack_class": {
+          "type": "string",
+          "pattern": "^C-[0-9]{2}$"
+        },
+        "trace": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "role",
+              "path",
+              "line",
+              "note"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "role": {
+                "enum": [
+                  "entrypoint",
+                  "propagation",
+                  "sink"
+                ]
+              },
+              "path": {
+                "type": "string",
+                "minLength": 1
+              },
+              "line": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "note": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "evidence": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scan_fingerprints": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{12}$"
+          }
+        },
+        "hardening": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "verdict": {
+          "const": "needs_validation"
+        },
+        "claimed_root_cause": {
+          "type": "string",
+          "minLength": 1
+        },
+        "blockers": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "validation_plan": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "local": {
+              "type": "string",
+              "minLength": 1
+            },
+            "deployment": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "rejected": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "verdict",
+        "fingerprint",
+        "title",
+        "description",
+        "attack_class",
+        "trace",
+        "evidence",
+        "claimed_root_cause",
+        "reason"
+      ],
+      "properties": {
+        "fingerprint": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "attack_class": {
+          "type": "string",
+          "pattern": "^C-[0-9]{2}$"
+        },
+        "trace": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "role",
+              "path",
+              "line",
+              "note"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "role": {
+                "enum": [
+                  "entrypoint",
+                  "propagation",
+                  "sink"
+                ]
+              },
+              "path": {
+                "type": "string",
+                "minLength": 1
+              },
+              "line": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "note": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "evidence": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scan_fingerprints": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{12}$"
+          }
+        },
+        "hardening": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "verdict": {
+          "const": "rejected"
+        },
+        "claimed_root_cause": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

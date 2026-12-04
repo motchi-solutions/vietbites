@@ -1,0 +1,188 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/encryption-audit/coverage-ledger.schema.json",
+  "title": "encryption-audit coverage ledger",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "coverage_id",
+      "canonical_refs",
+      "starting_paths",
+      "status",
+      "agent_id",
+      "reviewed_paths",
+      "checks",
+      "result_fingerprints",
+      "unresolved",
+      "wave"
+    ],
+    "properties": {
+      "coverage_id": {
+        "type": "string",
+        "minLength": 1
+      },
+      "canonical_refs": {
+        "type": "object",
+        "required": [
+          "subsystem",
+          "attack_class"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "subsystem": {
+            "type": "string",
+            "minLength": 1
+          },
+          "attack_class": {
+            "type": "string",
+            "pattern": "^C-[0-9]{2}$"
+          },
+          "lifecycle": {
+            "enum": [
+              "create",
+              "store",
+              "use",
+              "rotate",
+              "destroy"
+            ]
+          }
+        }
+      },
+      "starting_paths": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "status": {
+        "enum": [
+          "planned",
+          "in_progress",
+          "covered",
+          "candidate",
+          "blocked",
+          "deferred",
+          "not_applicable",
+          "out_of_scope"
+        ]
+      },
+      "agent_id": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "reviewed_paths": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "checks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": [
+            "agent_id",
+            "reviewed_paths",
+            "invariant",
+            "method",
+            "result",
+            "artifact"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "agent_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "reviewed_paths": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "invariant": {
+              "type": "string",
+              "minLength": 1
+            },
+            "method": {
+              "enum": [
+                "source",
+                "local"
+              ]
+            },
+            "result": {
+              "type": "string",
+              "minLength": 1
+            },
+            "artifact": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        }
+      },
+      "result_fingerprints": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$"
+        }
+      },
+      "unresolved": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "wave": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "attempts": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "prior_status": {
+        "enum": [
+          "none",
+          "new",
+          "unchanged",
+          "changed",
+          "prior_confirmed",
+          "prior_needs_validation",
+          "prior_deferred",
+          "prior_blocked",
+          "prior_out_of_scope"
+        ]
+      },
+      "source_hashes": {
+        "type": "object",
+        "additionalProperties": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "hardening": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "description": "The status rules (which fields must be empty or filled per status), the coverage_id derivation and sorting are enforced by scripts/validate-coverage-ledger."
+}
