@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Check that an output folder is safe for audit files. Python 3.7+ standard library only. No network. Read-only.
+
+Usage: check-out-dir <repo> <out>
+Safe means: the folder is outside the repo, or inside it and ignored by git (so reports never get committed).
+Exit codes: 0 safe, 1 not safe (ask the user for another folder or a .gitignore line), 2 error.
+"""
+import os
+import subprocess
+import sys
+
+
+def main(argv):
+    if len(argv) != 2:
+        print(__doc__.strip())
+        return 2
+    repo, out = os.path.realpath(argv[0]), os.path.realpath(argv[1])
+    if not os.path.isdir(repo):
+        print("repo is not a folder")
+        return 2
+    if os.path.commonpath([repo, out]) != repo:
+        print("safe: output is outside the repo")
+        return 0
+    rel = os.path.relpath(out, repo)
+    try:
+        p = subprocess.run(["git", "-C", repo, "check-ignore", "-q", "--", rel.rstrip("/") + "/x"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        print("not safe: git is not available, so the ignore status is unknown")
+        return 1
+    if p.returncode == 0:
+        print("safe: output is inside the repo but ignored by git")
+        return 0
+    print("not safe: %s is inside the repo and not ignored by git. Add it to .gitignore or choose a folder outside the repo." % rel)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

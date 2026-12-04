@@ -1,0 +1,447 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/encryption-audit/findings.schema.json",
+  "title": "encryption-audit findings",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "tool",
+    "scan_root",
+    "summary",
+    "findings",
+    "ignored",
+    "ignore_expired",
+    "skipped_total",
+    "skipped",
+    "third_parties",
+    "unknowns"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.1"
+    },
+    "tool": {
+      "type": "string"
+    },
+    "commit": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Git commit hash of the scanned tree, or null if not a git repo."
+    },
+    "scan_root": {
+      "type": "string",
+      "description": "Always '.'; paths in findings are relative to the scanned folder."
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "total",
+        "by_class",
+        "by_priority",
+        "ignored",
+        "ignore_expired"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Active findings. Ignored findings are not counted here."
+        },
+        "by_class": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer"
+          }
+        },
+        "by_priority": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer"
+          }
+        },
+        "ignored": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ignore_expired": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/finding"
+      }
+    },
+    "ignored": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ignored_finding"
+      }
+    },
+    "ignore_expired": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "reason",
+          "owner",
+          "expires",
+          "matched",
+          "entry"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
+          },
+          "expires": {
+            "type": "string",
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+          },
+          "matched": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "entry": {
+            "type": [
+              "string",
+              "object"
+            ]
+          }
+        }
+      }
+    },
+    "baseline": {
+      "type": "object",
+      "required": [
+        "new",
+        "existing",
+        "fixed"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "new": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "existing": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "fixed": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "skipped_total": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "skipped": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "path",
+          "reason"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "third_parties": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/third_party"
+      }
+    },
+    "unknowns": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "what",
+          "settled_by"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "what": {
+            "type": "string"
+          },
+          "settled_by": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "finding": {
+      "type": "object",
+      "required": [
+        "id",
+        "fingerprint",
+        "rule_id",
+        "file",
+        "line",
+        "ecosystem",
+        "purpose",
+        "kind",
+        "role",
+        "algorithm",
+        "key_size",
+        "class",
+        "data_protected",
+        "data_lifetime",
+        "controlled_by",
+        "exposure",
+        "priority",
+        "confidence",
+        "fix",
+        "compliance",
+        "evidence",
+        "flags"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^F-[0-9]{4}$",
+          "description": "Numbered in this run only. Use fingerprint to track a finding between runs."
+        },
+        "fingerprint": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{12}$",
+          "description": "Stable between runs while the rule, file and algorithm stay the same. Does not change when line numbers move."
+        },
+        "rule_id": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ecosystem": {
+          "type": "string"
+        },
+        "purpose": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "key-exchange",
+            "public-key",
+            "signature",
+            "symmetric",
+            "hash",
+            "mac",
+            "password-hash",
+            "rng",
+            "tls-config",
+            "key-material",
+            "certificate",
+            "token",
+            "protocol",
+            "config",
+            "other"
+          ]
+        },
+        "role": {
+          "enum": [
+            "key-exchange",
+            "signature",
+            "symmetric",
+            "hash",
+            "public-key-unspecified",
+            "other"
+          ]
+        },
+        "algorithm": {
+          "type": "string"
+        },
+        "key_size": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "class": {
+          "enum": [
+            "WEAK",
+            "QUANTUM-VULNERABLE",
+            "SAFE",
+            "PQ-READY",
+            "UNKNOWN"
+          ]
+        },
+        "data_protected": {
+          "type": "string"
+        },
+        "data_lifetime": {
+          "type": "string",
+          "description": "How long the protected data must stay secret, or 'unknown'."
+        },
+        "controlled_by": {
+          "enum": [
+            "user",
+            "vendor",
+            "unknown"
+          ]
+        },
+        "exposure": {
+          "enum": [
+            "public-internet",
+            "private-network",
+            "local",
+            "unknown"
+          ]
+        },
+        "priority": {
+          "enum": [
+            "P1",
+            "P2",
+            "P3",
+            "P4",
+            "none",
+            "review"
+          ]
+        },
+        "confidence": {
+          "enum": [
+            "High",
+            "Medium",
+            "Low"
+          ]
+        },
+        "fix": {
+          "type": "string"
+        },
+        "compliance": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Guidance only. IDs are explained in references/compliance-mapping.md."
+        },
+        "evidence": {
+          "type": "string",
+          "description": "Trimmed source line. Secrets are replaced with [redacted]."
+        },
+        "flags": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "possible-incident",
+              "needs-openssl",
+              "doc-claim",
+              "doc-mismatch",
+              "test-code"
+            ]
+          }
+        },
+        "status": {
+          "enum": [
+            "new",
+            "existing"
+          ],
+          "description": "Only present when --baseline is used."
+        },
+        "details": {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "ignore": {
+          "type": "object",
+          "required": [
+            "reason",
+            "owner",
+            "expires"
+          ],
+          "additionalProperties": false,
+          "description": "Only present on ignored findings.",
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "owner": {
+              "type": "string"
+            },
+            "expires": {
+              "type": "string",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+            }
+          }
+        }
+      }
+    },
+    "ignored_finding": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/finding"
+        }
+      ],
+      "type": "object",
+      "required": [
+        "ignore"
+      ]
+    },
+    "third_party": {
+      "type": "object",
+      "required": [
+        "host",
+        "controlled_by",
+        "files"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "controlled_by": {
+          "enum": [
+            "vendor"
+          ]
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}
