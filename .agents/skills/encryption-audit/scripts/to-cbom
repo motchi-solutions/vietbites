@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Makes a CycloneDX 1.7 CBOM from findings.json. Read-only. No network.
+Usage: to-cbom <findings.json> [--out cbom.json]"""
+import argparse
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cbom_lib  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("findings")
+    ap.add_argument("--out", default=None)
+    a = ap.parse_args()
+    try:
+        with open(a.findings, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        text = json.dumps(cbom_lib.build_cbom(doc), indent=2) + "\n"
+    except (OSError, ValueError, KeyError) as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    if a.out:
+        with open(a.out, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

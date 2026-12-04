@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Seed the full-audit coverage ledger from scanner output. Python 3.7+ standard library only. No network. Read-only.
+
+Usage: seed-ledger <findings.json> --repo <folder> [--profile quick|standard|deep] [--prior old-ledger.json]
+                   [--scope PATH ...] --out coverage-ledger.json
+Makes one unit per subsystem x attack class (x lifecycle for key management in `deep`). The rules are fixed, so two
+runs on the same findings give the same ledger. Every subsystem with code gets a C-00 sweep unit, so a place where
+the scanner found nothing is still looked at. Paths outside --scope become out_of_scope units, never covered ones.
+"""
+import hashlib
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ledger_lib as L  # noqa: E402
+
+CODE_EXT = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".java", ".kt", ".kts", ".cs", ".rs", ".c", ".h",
+            ".cc", ".cpp", ".hpp", ".php", ".rb", ".swift", ".dart", ".scala", ".tf", ".bicep", ".yaml", ".yml", ".conf",
+            ".toml", ".properties", ".json", ".sh"}
+SKIP = {".git", "node_modules", "vendor", "dist", "build", "target", ".venv", "venv", "__pycache__", ".encryption-audit", "Pods"}
+GROUP_DIRS = {"packages", "apps", "services", "libs", "modules", "crates", "cmd", "plugins"}
+KIND_CLASSES = {
+    "key-exchange": ("C-10", "C-11", "C-14"), "public-key": ("C-07", "C-11", "C-14"), "signature": ("C-04", "C-11", "C-14"),
+    "symmetric": ("C-01", "C-02", "C-03", "C-07"), "hash": ("C-01", "C-12"), "mac": ("C-04", "C-05", "C-12"),
+    "password-hash": ("C-05", "C-08", "C-09"), "rng": ("C-06",), "tls-config": ("C-10", "C-14"),
+    "key-material": ("C-07", "C-18"), "certificate": ("C-10", "C-13"), "token": ("C-04", "C-05", "C-06", "C-07"),
+    "protocol": ("C-10", "C-12"), "config": ("C-10", "C-15"), "other": ("C-01",),
+}
+ECO_CLASSES = {"iac": ("C-15",), "cloud-kms-cdn-lb": ("C-15",), "secret-managers": ("C-15", "C-07"), "k8s-mesh": ("C-10", "C-15"),
+               "supply-chain": ("C-16",), "docs": ("C-17",)}
+SRC_EXT = {".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".java", ".kt", ".kts", ".cs", ".rs", ".c", ".h", ".cc", ".cpp",
+           ".hpp", ".php", ".rb", ".swift", ".dart", ".scala"}
+ALWAYS = ("C-06", "C-07")  # only for subsystems that hold source code, because only code can create or use keys
+
+
+def subsystem(path):
+    parts = path.split("/")
+    if len(parts) == 1:
+        return "."
+    if parts[0] in GROUP_DIRS and len(parts) > 2:
+        return parts[0] + "/" + parts[1]
+    return parts[0]
+
+
+def sha(root, rel):
+    try:
+        h = hashlib.sha256()
+        with open(os.path.join(root, rel), "rb") as fh:
+            h.update(fh.read(2 * 1024 * 1024))
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def in_scope(path, scope):
+    return not scope or any(path == s or path.startswith(s.rstrip("/") + "/") for s in scope)
+
+
+def main(argv):
+    if not argv or argv[0].startswith("-"):
+        print(__doc__.strip())
+        return 2
+    fpath, repo, out, profile, prior, scope = argv[0], None, None, "standard", None, []
+    rest = argv[1:]
+    while rest:
+        a = rest.pop(0)
+        if a == "--repo" and rest:
+            repo = rest.pop(0)
+        elif a == "--out" and rest:
+            out = rest.pop(0)
+        elif a == "--profile" and rest:
+            profile = rest.pop(0)
+        elif a == "--prior" and rest:
+            prior = rest.pop(0)
+        elif a == "--scope" and rest:
+            scope.append(rest.pop(0))
+        else:
+            print("unknown argument: %s" % a)
+            return 2
+    if not repo or not out or profile not in L.PROFILES:
+        print("need --repo, --out and a profile of quick, standard or deep")
+        return 2
+    doc, e = L.load_json(fpath, "findings")
+    if e or not isinstance(doc, dict):
+        print(e or "findings.json must be an object")
+        return 2
+    prior_units = {}
+    if prior:
+        pl, pe = L.load_json(prior, "prior ledger")
+        if pe or not isinstance(pl, list):
+            print(pe or "prior ledger must be a list")
+            return 2
+        prior_units = {u.get("coverage_id"): u for u in pl if isinstance(u, dict)}
+    # (subsystem, class) -> set of starting paths
+    want = {}
+    subs = set()
+    src_subs = set()
+
+    def need(sub, cls, path):
+        want.setdefault((sub, cls), set()).add(path)
+
+    for f in doc.get("findings", []):
+        p = f.get("file", "")
+        if not L.safe_rel_path(p):
+            continue
+        sub = subsystem(p)
+        subs.add(sub)
+        for c in KIND_CLASSES.get(f.get("kind"), ("C-01",)) + ECO_CLASSES.get(f.get("ecosystem"), ()):
+            need(sub, c, p)
+        if "doc-claim" in f.get("flags", []) or "doc-mismatch" in f.get("flags", []):
+            need(sub, "C-17", p)
+        if f.get("class") == "QUANTUM-VULNERABLE":
+            need(sub, "C-14", p)
+    repo = os.path.realpath(repo)
+    for d, dirs, names in os.walk(repo):
+        dirs[:] = sorted(x for x in dirs if x not in SKIP and not os.path.islink(os.path.join(d, x)))
+        for n in sorted(names):
+            if os.path.splitext(n)[1].lower() in CODE_EXT and not os.path.islink(os.path.join(d, n)):
+                rel = os.path.relpath(os.path.join(d, n), repo).replace(os.sep, "/")
+                sub = subsystem(rel)
+                subs.add(sub)
+                if os.path.splitext(n)[1].lower() in SRC_EXT:
+                    src_subs.add(sub)
+                if len(want.setdefault((sub, "C-00"), set())) < 25:
+                    want[(sub, "C-00")].add(rel)
+    for sub in sorted(src_subs):
+        for c in ALWAYS:
+            want.setdefault((sub, c), set())
+            if not want[(sub, c)]:
+                want[(sub, c)].update(sorted(want.get((sub, "C-00"), set()))[:10])
+    for key in [k for k, v in want.items() if not v]:
+        del want[key]  # a unit with nothing to read would only be noise
+    units = {}
+    for (sub, cls), paths in want.items():
+        keys = [sub]
+        if profile == "quick":
+            keys = [L.QUICK_SUBSYSTEM]
+        lifes = [None]
+        if profile == "deep" and cls == "C-07":
+            lifes = list(L.LIFECYCLES)
+        for s in keys:
+            for life in lifes:
+                refs = {"subsystem": s, "attack_class": cls}
+                if life:
+                    refs["lifecycle"] = life
+                cid = L.coverage_id(refs)
+                u = units.get(cid)
+                if u is None:
+                    u = {"coverage_id": cid, "canonical_refs": refs, "starting_paths": [], "status": "planned", "agent_id": None,
+                         "reviewed_paths": [], "checks": [], "result_fingerprints": [], "unresolved": [], "wave": 1,
+                         "attempts": [], "prior_status": "none"}
+                    units[cid] = u
+                u["starting_paths"] = sorted(set(u["starting_paths"]) | set(paths))[:200]
+                if not all(in_scope(p, scope) for p in u["starting_paths"]) and scope:
+                    keep = [p for p in u["starting_paths"] if in_scope(p, scope)]
+                    if not keep:
+                        u["status"] = "out_of_scope"
+                        u["unresolved"] = ["outside --scope: %s" % ", ".join(scope)]
+                    else:
+                        u["starting_paths"] = keep
+                        u["status"] = "planned"  # in quick, one unit holds many subsystems: any in-scope path makes it work to do
+                        u["unresolved"] = []
+    for cid, u in units.items():
+        hashes = {p: sha(repo, p) for p in u["starting_paths"][:200]}
+        u["source_hashes"] = hashes
+        pu = prior_units.get(cid)
+        if prior:
+            if pu is None:
+                u["prior_status"] = "new"
+            elif pu.get("source_hashes") == hashes:
+                u["prior_status"] = "unchanged"
+            else:
+                u["prior_status"] = "changed"
+    ordered = [units[k] for k in sorted(units)]
+    with open(out, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(ordered, fh, indent=2)
+        fh.write("\n")
+    by = {}
+    for u in ordered:
+        by[u["status"]] = by.get(u["status"], 0) + 1
+    print("seeded %d units (%s) profile=%s -> %s" % (len(ordered), ", ".join("%s=%d" % kv for kv in sorted(by.items())), profile, out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Validate a full-audit coverage ledger. Python 3.7+ standard library only. No network. Read-only.
+
+Usage: validate-coverage-ledger <coverage-ledger.json> [--findings audit-findings.json] [--require-complete]
+Exit codes: 0 valid, 1 invalid (or incomplete with --require-complete), 2 cannot read the input.
+Valid means the format and the state rules hold. It does not mean the audit was good.
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ledger_lib as L  # noqa: E402
+
+
+def main(argv):
+    if not argv or argv[0].startswith("-"):
+        print(__doc__.strip())
+        return 2
+    path, findings, need_complete = argv[0], None, False
+    rest = argv[1:]
+    while rest:
+        a = rest.pop(0)
+        if a == "--findings" and rest:
+            findings = rest.pop(0)
+        elif a == "--require-complete":
+            need_complete = True
+        else:
+            print("unknown argument: %s" % a)
+            return 2
+    ledger, e = L.load_json(path, "ledger")
+    if e:
+        print(e)
+        return 2
+    err = L.Errors()
+    if not isinstance(ledger, list):
+        print("ledger must be a JSON array of units")
+        return 1
+    if len(ledger) > L.MAX_UNITS:
+        print("ledger has more than %d units" % L.MAX_UNITS)
+        return 1
+    seen = {}
+    for i, u in enumerate(ledger):
+        L.validate_unit(u, i, err)
+        if isinstance(u, dict) and isinstance(u.get("coverage_id"), str):
+            if u["coverage_id"] in seen:
+                err.add("units[%d]" % i, "duplicate coverage_id (also units[%d])" % seen[u["coverage_id"]])
+            seen[u["coverage_id"]] = i
+    ids = [u.get("coverage_id", "") for u in ledger if isinstance(u, dict)]
+    if ids != sorted(ids):
+        err.add("ledger", "units must be sorted by coverage_id")
+    linked = set()
+    for u in ledger:
+        if isinstance(u, dict) and isinstance(u.get("result_fingerprints"), list):
+            linked.update(f for f in u["result_fingerprints"] if isinstance(f, str))
+    if findings:
+        doc, fe = L.load_json(findings, "findings")
+        if fe:
+            print(fe)
+            return 2
+        recs = doc.get("records", []) if isinstance(doc, dict) else []
+        fps = {r.get("fingerprint") for r in recs if isinstance(r, dict)}
+        for f in sorted(linked - fps):
+            err.add("ledger", "fingerprint %s is linked from a unit but has no record in the findings file" % f)
+        for r in recs:
+            if isinstance(r, dict) and r.get("verdict") in ("confirmed", "needs_validation") and r.get("fingerprint") not in linked:
+                err.add("findings", "record %s is not linked from any ledger unit" % r.get("fingerprint"))
+    counts = {}
+    for u in ledger:
+        if isinstance(u, dict):
+            counts[u.get("status")] = counts.get(u.get("status"), 0) + 1
+    open_states = [s for s in ("planned", "in_progress", "candidate", "blocked", "deferred") if counts.get(s)]
+    if findings and "candidate" in open_states and not err:
+        # a candidate unit is settled once every fingerprint it links has a verified record
+        open_states.remove("candidate")
+    for line in err.lines():
+        print("ERROR " + line)
+    print("units: %d  %s" % (len(ledger), "  ".join("%s=%d" % (k, counts[k]) for k in sorted(counts, key=str))))
+    if err:
+        print("INVALID")
+        return 1
+    if need_complete and open_states:
+        print("NOT COMPLETE: units still %s. Do not claim full coverage." % ", ".join(open_states))
+        return 1
+    print("VALID" + (" and complete" if need_complete else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Makes report.md from findings.json. Read-only. Python 3.7+ standard library only. No network.
+
+Usage: render-report <findings.json> [--out report.md] [--date YYYY-MM-DD]
+
+The text for each finding is a plain-words default. The agent should read the result,
+fill in owners, and add context from the real system (see references/implications.md).
+"""
+import argparse
+import datetime
+import json
+import sys
+
+PRI = {"P1": 0, "P2": 1, "P3": 2, "P4": 3, "review": 4, "none": 5}
+EXPO = {"public-internet": 0, "private-network": 1, "unknown": 2, "local": 3}
+CLASS_ORDER = ["WEAK", "QUANTUM-VULNERABLE", "UNKNOWN", "SAFE", "PQ-READY"]
+
+# what it protects / what an attacker could do / what depends on it / what breaks on change
+IMPACT = {
+    "key-exchange": ("the secrecy of data sent over this channel",
+                     "record the traffic today and decrypt it later, once a quantum computer can break the key exchange",
+                     "clients, servers, load balancers and CDNs that must agree on the same groups and versions",
+                     "old clients that cannot negotiate the new groups. Test a hybrid group with a fallback first"),
+    "public-key": ("keys that sign or encrypt for this system",
+                   "forge signatures or read protected keys once the algorithm is broken",
+                   "certificates, stored keys and every party that checks or uses them",
+                   "anything that has pinned or stored the old key. Run old and new keys side by side"),
+    "signature": ("proof that data, tokens or software came from you",
+                  "forge a signature after the algorithm is broken. Impact grows with how long the key lives",
+                  "verifiers: clients, partners, update systems",
+                  "verifiers that do not know the new algorithm. Publish two keys during the change"),
+    "symmetric": ("data stored or sent encrypted with a shared key",
+                  "read or change the data if the cipher or mode is weak",
+                  "stored data, backups and every service holding the key",
+                  "existing ciphertext. Use a version header so old and new data can both be read"),
+    "hash": ("integrity checks and fingerprints",
+             "create two inputs with the same hash if the hash is broken",
+             "anything that compares or stores the hash",
+             "stored hashes. Keep the old one for reading, write the new one"),
+    "mac": ("integrity of messages such as webhooks",
+            "forge messages if the MAC or secret is weak",
+            "senders and receivers that share the secret",
+            "partners that verify with the old method. Accept both for an overlap period"),
+    "password-hash": ("stored passwords",
+                      "crack passwords quickly if the database leaks",
+                      "the login flow and the user table",
+                      "nothing visible if you rehash at login. Keep verifying the old hash"),
+    "rng": ("the unpredictability of keys, tokens and nonces",
+            "guess tokens or keys",
+            "everything created from this generator",
+            "nothing, once swapped. Old tokens stay valid until they expire"),
+    "tls-config": ("traffic on connections that use this setting",
+                   "read or change traffic if the setting is weak or checks are off",
+                   "clients, partners and monitoring that connect here",
+                   "clients that only speak old TLS versions. Check logs for them first"),
+    "key-material": ("keys and secrets held in this place",
+                     "use the key or secret directly if they get a copy",
+                     "everything the key unlocks",
+                     "rotation needs a new key everywhere the old one is used"),
+    "certificate": ("the identity of a server, client or CA",
+                    "impersonate it once the key or signature algorithm is broken",
+                    "every client that trusts this certificate or its CA",
+                    "clients that pin the certificate. Use overlapping trust during rotation"),
+    "token": ("sessions and API access",
+              "forge or replay tokens if checks are weak",
+              "every service that accepts these tokens",
+              "tokens in flight. Publish two keys (kid) during a change"),
+    "config": ("sessions or traffic", "read or change them on the network", "browsers and clients", "very little. Test sign-in"),
+    "other": ("see the finding", "see the finding", "see the finding", "see the finding"),
+}
+PLAN_DAYS = {"P1": 30, "P2": 180, "P3": 365, "P4": 540, "review": 60}
+PLAN_LABEL = {"P1": "Fix now", "P2": "Plan hybrid post-quantum key exchange", "P3": "Plan long-lived signing keys and CAs",
+              "P4": "Plan short-lived tokens and signatures", "review": "Resolve unknowns"}
+
+
+def esc(s):
+    return str(s).replace("|", "\\|").replace("\n", " ")
+
+
+def loc(f):
+    return "%s:%s" % (f["file"], f["line"]) if f["line"] else f["file"]
+
+
+def table(rows, head):
+    out = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    for r in rows:
+        out.append("| " + " | ".join(esc(x) for x in r) + " |")
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("findings")
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--date", default=None)
+    a = ap.parse_args()
+    doc = json.load(open(a.findings, encoding="utf-8"))
+    fs = doc["findings"]
+    day = datetime.date.today() if not a.date else datetime.date(*[int(x) for x in a.date.split("-")])
+    code = [f for f in fs if "doc-claim" not in f["flags"]]
+    L = []
+    s = doc["summary"]
+    L += ["# Encryption audit report", "",
+          "Scan of this folder. Commit: `%s`. Date: %s. Tool: %s." % (doc.get("commit") or "none", day.isoformat(), doc["tool"]), "",
+          "## 1. Summary", ""]
+    L += ["- Total findings: **%d**" % s["total"]]
+    for c in CLASS_ORDER:
+        if s["by_class"].get(c):
+            L.append("- %s: %d" % (c, s["by_class"][c]))
+    inc = [f for f in fs if "possible-incident" in f["flags"]]
+    if inc:
+        L += ["", "**Possible incident:** %d private key, keystore or secret file(s) are in this folder. Treat them as exposed until a person confirms. Paths are in section 3." % len(inc)]
+    L += ["", "How to read this: WEAK means fix now. QUANTUM-VULNERABLE means safe today but breakable later by a large quantum computer. UNKNOWN means the files could not settle it.", ""]
+    L += ["## 2. Inventory", ""]
+    eco = {}
+    for f in code:
+        eco.setdefault(f["ecosystem"], {}).setdefault(f["class"], 0)
+        eco[f["ecosystem"]][f["class"]] += 1
+    rows = [[e] + [eco[e].get(c, 0) for c in CLASS_ORDER] for e in sorted(eco)]
+    L += table(rows, ["Area"] + CLASS_ORDER) + [""]
+    L += ["## 3. WEAK: fix now", ""]
+    weak = [f for f in code if f["class"] == "WEAK"]
+    if weak:
+        L += table([[f["id"], loc(f), f["algorithm"], f["confidence"], f["fix"]] for f in weak], ["ID", "Where", "What", "Confidence", "Fix"]) + [""]
+        for f in weak[:25]:
+            im = IMPACT.get(f["kind"], IMPACT["other"])
+            L.append("- **%s** protects %s. Because it is WEAK, an attacker may be able to break it today without a quantum computer (general harm: %s). It depends on %s. If it changes: %s." % (f["id"], im[0], im[1], im[2], im[3]))
+        L.append("")
+    else:
+        L += ["None found.", ""]
+    L += ["## 4. Quantum-vulnerable, by priority", ""]
+    for p, label in (("P2", "P2: key exchange that may protect data past about 2030 (record now, decrypt later)"),
+                     ("P3", "P3: long-lived signing keys and CAs"), ("P4", "P4: short-lived tokens and signatures")):
+        sel = [f for f in code if f["class"] == "QUANTUM-VULNERABLE" and f["priority"] == p]
+        L += ["### " + label, ""]
+        if sel:
+            L += table([[f["id"], loc(f), f["algorithm"], f["exposure"], f["fix"]] for f in sel], ["ID", "Where", "What", "Exposure", "Fix"]) + [""]
+            seen = set()
+            for f in sel:
+                if f["kind"] in seen:
+                    continue
+                seen.add(f["kind"])
+                im = IMPACT.get(f["kind"], IMPACT["other"])
+                L.append("- **%s findings** protect %s. An attacker could %s. They depend on %s. If they change: %s." % (f["kind"], im[0], im[1], im[2], im[3]))
+            L.append("")
+        else:
+            L += ["None found.", ""]
+    L += ["## 5. Docs versus code", ""]
+    mm = [f for f in fs if f["rule_id"] == "DOC-MISMATCH"]
+    claims = [f for f in fs if "doc-claim" in f["flags"]]
+    L.append("%d doc claim(s) read, %d mismatch(es)." % (len(claims), len(mm)))
+    if mm:
+        L += [""] + table([[f["id"], loc(f), f.get("details", {}).get("detail", "")] for f in mm], ["ID", "Doc location", "Mismatch"])
+    L += ["", "## 6. Crypto-agility check", "",
+          "This is what the files show. Items marked unknown need a person or a live check.", ""]
+    cfg_files = sum(1 for f in code if f["file"].lower().endswith((".conf", ".cfg", ".yaml", ".yml", ".tf", ".json", ".toml", ".properties")))
+    L += table([
+        ["Algorithms set in config (not hard-coded)", "%d of %d findings are in config files" % (cfg_files, len(code))],
+        ["Two keys published at once (JWKS with kid)", "JWKS endpoint found" if any(f["rule_id"] == "ID-JWKS" for f in fs) else "not found in files (unknown)"],
+        ["Versioned ciphertext headers", "unknown (cannot be seen from findings; check the encryption code)"],
+        ["Multi-CA trust during rotation", "unknown (check trust stores and mesh config)"],
+        ["PQ-capable libraries or policies present", "%d PQ-READY finding(s)" % sum(1 for f in code if f["class"] == "PQ-READY")],
+    ], ["Question", "Answer"]) + [""]
+    L += ["## 7. Data lifetime", "",
+          "How long data must stay secret decides how urgent key-exchange findings are. Lifetime is **unknown** for every finding until the data owners answer.", ""]
+    kx = [f for f in code if f["priority"] == "P2"]
+    L.append("%d finding(s) at P2 need a lifetime answer. Ask: does this data need to stay secret after 2030?" % len(kx))
+    L += ["", "## 8. Third parties", ""]
+    if doc["third_parties"]:
+        L += table([[t["host"], t["controlled_by"], ", ".join(t["files"][:3])] for t in doc["third_parties"]], ["Host", "Crypto controlled by", "Seen in"])
+        L += ["", "For each vendor, ask what post-quantum key exchange and signatures they offer. See references/standards-and-vendors.md."]
+    else:
+        L.append("No external hosts found in files.")
+    L += ["", "## 9. Exposure ranking", "",
+          "Paths an attacker can record come first. Exposure is a guess from the file path unless a person confirms it.", ""]
+    rk = sorted([f for f in code if f["class"] in ("WEAK", "QUANTUM-VULNERABLE")],
+                key=lambda f: (EXPO.get(f["exposure"], 2), PRI.get(f["priority"], 9), f["file"], f["line"]))
+    L += table([[f["id"], loc(f), f["exposure"], f["priority"], f["algorithm"]] for f in rk[:40]], ["ID", "Where", "Exposure", "Priority", "What"]) + [""]
+    L += ["## 10. Compliance mapping", "",
+          "Guidance only. Not a compliance assessment or legal advice. IDs are explained in references/compliance-mapping.md.", ""]
+    refs = {}
+    for f in code:
+        for r in f.get("compliance", []):
+            refs.setdefault(r, []).append(f["id"])
+    if refs:
+        L += table([[r, len(v), ", ".join(v[:8]) + (" ..." if len(v) > 8 else "")] for r, v in sorted(refs.items())],
+                   ["Reference", "Findings", "Finding IDs"]) + [""]
+    else:
+        L += ["No references apply.", ""]
+    L += ["## 11. Ignored items", ""]
+    ign = doc.get("ignored", [])
+    exp = doc.get("ignore_expired", [])
+    if ign:
+        L += table([[f["id"], loc(f), f["algorithm"], f["ignore"]["reason"], f["ignore"]["owner"], f["ignore"]["expires"]] for f in ign],
+                   ["ID", "Where", "What", "Reason", "Owner", "Expires"]) + [""]
+    else:
+        L += ["No findings are ignored.", ""]
+    if exp:
+        L += ["**Expired ignore entries (their findings are reported again above):**", ""]
+        L += table([[str(e["entry"]), e["reason"], e["owner"], e["expires"], ", ".join(e["matched"][:8])] for e in exp],
+                   ["Entry", "Reason", "Owner", "Expired on", "Finding IDs"]) + [""]
+    sk = doc.get("skipped", [])
+    if doc.get("skipped_total"):
+        L += ["**Skipped by the scanner (%d):**" % doc["skipped_total"], ""]
+        L += table([[x["path"], x["reason"]] for x in sk[:20]], ["Path", "Why"])
+        if doc["skipped_total"] > 20:
+            L.append("")
+            L.append("... and %d more (see findings.json)." % (doc["skipped_total"] - 20))
+        L.append("")
+    L += ["## 12. Unknowns", ""]
+    L += table([[u["what"], u["settled_by"]] for u in doc["unknowns"]], ["What is unknown", "What would settle it"])
+    unk = [f for f in code if f["class"] == "UNKNOWN"]
+    if unk:
+        L += ["", "%d finding(s) have class UNKNOWN: %s." % (len(unk), ", ".join(f["id"] for f in unk[:15]))]
+    L += ["", "## 13. Plan", "", "Dates count from the scan date. Owners are blank: assign a person or team to each row.", ""]
+    rows = []
+    for p in ("P1", "P2", "P3", "P4", "review"):
+        n = sum(1 for f in code if f["priority"] == p)
+        if n:
+            rows.append([PLAN_LABEL[p], p, n, (day + datetime.timedelta(days=PLAN_DAYS[p])).isoformat(), "unassigned"])
+    L += table(rows, ["Step", "Priority", "Findings", "Target date", "Owner"]) + [""]
+    text = "\n".join(L) + "\n"
+    if a.out:
+        with open(a.out, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

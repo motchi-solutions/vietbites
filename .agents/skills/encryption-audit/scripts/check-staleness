@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Flags facts that are older than 180 days, or that have no date and no VERIFY label.
+Read-only. Python 3.7+ standard library only. No network.
+
+Usage: check-staleness [--today YYYY-MM-DD] [--max-days 180] [--json] [FILE ...]
+Default files: references/standards-and-vendors.md and references/compliance-mapping.md
+(next to this script's folder).
+
+A "fact" is a row in a markdown table (not the header row) that has a source link or a VERIFY label. It is fine if it has either
+a date (YYYY-MM-DD) that is not too old, or the word VERIFY.
+Exit codes: 0 = all facts fresh, 1 = something is stale or undated, 2 = error.
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import sys
+
+DATE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULTS = [os.path.join(HERE, "..", "references", "standards-and-vendors.md"),
+            os.path.join(HERE, "..", "references", "compliance-mapping.md")]
+
+
+def table_rows(lines):
+    """Yields (line_number, text) for body rows of markdown tables."""
+    for i, ln in enumerate(lines):
+        if not ln.startswith("|"):
+            continue
+        if re.match(r"^\|[\s:|-]+\|?\s*$", ln):
+            continue  # separator
+        nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        if re.match(r"^\|[\s:|-]+\|?\s*$", nxt):
+            continue  # header row
+        yield i + 1, ln
+
+
+def check_file(path, today, max_days):
+    out = []
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    for n, ln in table_rows(lines):
+        dates = []
+        for y, m, d in DATE.findall(ln):
+            try:
+                dates.append(datetime.date(int(y), int(m), int(d)))
+            except ValueError:
+                pass
+        has_verify = "VERIFY" in ln
+        if "http" not in ln and not has_verify:
+            continue  # not a fact row (no source link and no VERIFY label)
+        label = ln.strip("| ").split("|")[0].strip()[:60]
+        if not dates and not has_verify:
+            out.append({"file": os.path.basename(path), "line": n, "fact": label, "problem": "no date and no VERIFY label"})
+            continue
+        if dates:
+            age = (today - max(dates)).days
+            if age > max_days and not has_verify:
+                out.append({"file": os.path.basename(path), "line": n, "fact": label,
+                            "problem": "last verified %d days ago (limit %d)" % (age, max_days)})
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("files", nargs="*")
+    ap.add_argument("--today", default=None)
+    ap.add_argument("--max-days", type=int, default=180)
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    try:
+        today = datetime.date(*[int(x) for x in a.today.split("-")]) if a.today else datetime.date.today()
+        files = a.files or [p for p in DEFAULTS if os.path.exists(p)]
+        if not files:
+            print("error: no fact files found", file=sys.stderr)
+            return 2
+        problems = []
+        for p in files:
+            problems += check_file(p, today, a.max_days)
+    except (OSError, ValueError) as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    if a.json:
+        print(json.dumps({"today": today.isoformat(), "max_days": a.max_days, "problems": problems}, indent=2))
+    elif problems:
+        print("%d fact(s) need a re-check:" % len(problems))
+        for p in problems:
+            print("  %s:%d  %s  (%s)" % (p["file"], p["line"], p["fact"], p["problem"]))
+    else:
+        print("all facts are fresh (checked %d file(s), limit %d days)" % (len(files), a.max_days))
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

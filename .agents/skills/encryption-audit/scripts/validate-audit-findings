@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Validate a full-audit findings file. Python 3.7+ standard library only. No network. Read-only.
+
+Usage: validate-audit-findings <audit-findings.json>
+Exit codes: 0 valid, 1 invalid, 2 cannot read the input.
+Only `confirmed` records carry a severity. `needs_validation` and `rejected` records never do.
+"""
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ledger_lib as L  # noqa: E402
+
+LEVELS = ("low", "medium", "high")
+OVERALL = ("informational", "low", "medium", "high", "critical")
+ORDER = {v: i for i, v in enumerate(OVERALL)}
+BASE = {"verdict", "fingerprint", "title", "description", "attack_class", "trace", "evidence"}
+OPTIONAL = {"scan_fingerprints", "hardening"}
+ONLY = {
+    "confirmed": {"root_cause", "intended_behavior", "protected_asset", "attacker", "conditions", "execution",
+                  "observed_result", "severity", "remediation", "confidence"},
+    "needs_validation": {"claimed_root_cause", "blockers", "validation_plan"},
+    "rejected": {"claimed_root_cause", "reason"},
+}
+SECRET = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY|eyJ[A-Za-z0-9_-]{10,}\.eyJ|AKIA[0-9A-Z]{16}")
+
+
+def nonempty(v):
+    return isinstance(v, str) and bool(v.strip())
+
+
+def check_record(r, i, err):
+    w = "records[%d]" % i
+    if not isinstance(r, dict):
+        err.add(w, "must be an object")
+        return
+    v = r.get("verdict")
+    if v not in ONLY:
+        err.add(w, "verdict must be confirmed, needs_validation or rejected")
+        return
+    allowed = BASE | OPTIONAL | ONLY[v]
+    for k in sorted(set(r) - allowed):
+        err.add(w, "field %r is not allowed for a %s record" % (k, v))
+    for k in sorted((BASE | ONLY[v]) - set(r)):
+        err.add(w, "missing field %r" % k)
+    if not isinstance(r.get("fingerprint"), str) or not L.FINGERPRINT.match(r.get("fingerprint", "")):
+        err.add(w, "bad fingerprint")
+    for k in ("title", "description", "evidence"):
+        if k in r and not nonempty(r[k]):
+            err.add(w, "%s must be non-empty text" % k)
+    if r.get("attack_class") not in L.CLASSES:
+        err.add(w, "attack_class must be a known class id (C-00 to C-18)")
+    tr = r.get("trace")
+    if not isinstance(tr, list) or not tr:
+        err.add(w, "trace must be a non-empty list")
+    else:
+        roles = []
+        for s in tr:
+            if not isinstance(s, dict) or s.get("role") not in ("entrypoint", "propagation", "sink") \
+                    or not L.safe_rel_path(s.get("path")) or not isinstance(s.get("line"), int) or s["line"] < 1 or not nonempty(s.get("note")):
+                err.add(w, "each trace step needs role, a safe relative path, line >= 1 and a note")
+                break
+            roles.append(s["role"])
+        else:
+            if len(roles) > 1 and (roles[0] != "entrypoint" or roles[-1] != "sink" or any(x != "propagation" for x in roles[1:-1])):
+                err.add(w, "a multi-step trace starts with entrypoint, ends with sink, and uses propagation between")
+            if len(roles) == 1 and roles[0] == "propagation":
+                err.add(w, "a one-step trace is an entrypoint or a sink")
+    for fp in r.get("scan_fingerprints", []):
+        if not isinstance(fp, str) or not re.match(r"^[0-9a-f]{12}$", fp):
+            err.add(w, "scan_fingerprints must be 12-character scanner fingerprints")
+    if SECRET.search(repr(r)):
+        err.add(w, "the record contains secret-like text. Remove it (give path and type only)")
+    if v == "confirmed":
+        for k in ("root_cause", "intended_behavior", "protected_asset", "attacker", "observed_result", "remediation"):
+            if k in r and not nonempty(r[k]):
+                err.add(w, "%s must be non-empty text" % k)
+        if not isinstance(r.get("conditions"), list) or not r.get("conditions"):
+            err.add(w, "conditions must be a non-empty list")
+        ex = r.get("execution")
+        if not isinstance(ex, dict) or ex.get("method") not in ("source", "local") or not nonempty(ex.get("description")):
+            err.add(w, "execution needs method (source or local) and a description")
+        elif ex["method"] == "local" and not L.artifact_ok(ex.get("artifact"), ex.get("agent_id")):
+            err.add(w, "a local execution needs agent_id and an artifact under agents/<agent_id>/artifacts/")
+        sv = r.get("severity")
+        if not isinstance(sv, dict) or sv.get("likelihood") not in LEVELS or sv.get("impact") not in LEVELS or sv.get("overall") not in OVERALL:
+            err.add(w, "severity needs likelihood and impact (low|medium|high) and overall")
+        elif ORDER[sv["overall"]] > {"low": 1, "medium": 2, "high": 4}[sv["impact"]]:
+            err.add(w, "overall severity %s is higher than the demonstrated impact %s" % (sv["overall"], sv["impact"]))
+        if r.get("confidence") not in ("High", "Medium"):
+            err.add(w, "a confirmed record has confidence High or Medium")
+    elif v == "needs_validation":
+        if not isinstance(r.get("blockers"), list) or not r.get("blockers") or not all(nonempty(b) for b in r.get("blockers", [])):
+            err.add(w, "blockers must be a non-empty list of text")
+        vp = r.get("validation_plan")
+        if not isinstance(vp, dict) or not (nonempty(vp.get("local")) or nonempty(vp.get("deployment"))) or set(vp) - {"local", "deployment"}:
+            err.add(w, "validation_plan needs a local or deployment step (owner-observed, never a probe of a live system)")
+        if not nonempty(r.get("claimed_root_cause")):
+            err.add(w, "claimed_root_cause must be non-empty text")
+    else:
+        for k in ("claimed_root_cause", "reason"):
+            if k in r and not nonempty(r[k]):
+                err.add(w, "%s must be non-empty text" % k)
+
+
+def main(argv):
+    if len(argv) != 1 or argv[0].startswith("-"):
+        print(__doc__.strip())
+        return 2
+    doc, e = L.load_json(argv[0], "findings")
+    if e:
+        print(e)
+        return 2
+    err = L.Errors()
+    if not isinstance(doc, dict) or doc.get("schema_version") != "1.0" or not isinstance(doc.get("run"), dict) \
+            or not isinstance(doc.get("records"), list):
+        print("ERROR top level needs schema_version \"1.0\", run (object) and records (list)")
+        return 1
+    run = doc["run"]
+    if run.get("profile") not in L.PROFILES:
+        err.add("run", "profile must be quick, standard or deep")
+    if run.get("run_status") not in ("in_progress", "complete", "incomplete"):
+        err.add("run", "run_status must be in_progress, complete or incomplete")
+    if run.get("run_status") == "incomplete" and not nonempty(run.get("incomplete_reason")):
+        err.add("run", "an incomplete run needs incomplete_reason")
+    if not isinstance(run.get("scope_paths"), list):
+        err.add("run", "scope_paths must be a list (empty means the whole repo)")
+    if len(doc["records"]) > 1000:
+        err.add("records", "more than 1,000 records")
+    seen = set()
+    fps = [r.get("fingerprint") for r in doc["records"] if isinstance(r, dict)]
+    if fps != sorted(fps, key=str):
+        err.add("records", "records must be sorted by fingerprint")
+    for i, r in enumerate(doc["records"][:1000]):
+        check_record(r, i, err)
+        fp = r.get("fingerprint") if isinstance(r, dict) else None
+        if fp in seen:
+            err.add("records[%d]" % i, "duplicate fingerprint")
+        seen.add(fp)
+    for line in err.lines():
+        print("ERROR " + line)
+    by = {}
+    for r in doc["records"]:
+        if isinstance(r, dict):
+            by[r.get("verdict")] = by.get(r.get("verdict"), 0) + 1
+    print("records: %d  %s" % (len(doc["records"]), "  ".join("%s=%d" % (k, by[k]) for k in sorted(by, key=str))))
+    print("INVALID" if err else "VALID")
+    return 1 if err else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,935 @@
+#!/usr/bin/env python3
+"""encryption-audit scanner. Read-only. Python 3.7+ standard library only. No network.
+
+Usage:
+    scan <folder> [--out DIR] [--ci] [--fail-on weak|new-qv|qv] [--baseline FILE] [--since GIT_REF]
+         [--resume] [--ignore-file FILE] [--no-openssl] [--skip-secret-files] [--suggest-ignore]
+
+Writes findings.json, cbom.json and results.sarif to --out (default .encryption-audit/).
+It never prints or stores secret values. Private keys are reported by path and type only.
+The only programs it may start are the local `openssl` tool (to read PUBLIC certificates and keys)
+and `git` (to read the commit and, with --since, the list of changed files).
+Exit codes: 0 pass, 1 findings at or above --fail-on (only with --ci), 2 error.
+"""
+import argparse
+import base64
+import datetime
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cbom_lib  # noqa: E402
+import compliance_map as CM  # noqa: E402
+import rules as RL  # noqa: E402
+import sarif_lib  # noqa: E402
+from secret_names import is_secret_name  # noqa: E402
+
+SKILL_VERSION = "0.3.2"
+SKIP_DIRS = {".git", "__pycache__", ".encryption-audit", ".tox", ".mypy_cache"}
+# Skipped by default, and listed in the report: vendored or generated folders.
+VENDORED_DIRS = {"node_modules", "vendor", "third_party", "third-party", "bower_components", "dist", "build", "target",
+                 ".venv", "venv", "Pods", ".gradle",
+                 # build output of common frameworks: compiled copies of dependencies, not the project's own code
+                 ".next", ".nuxt", ".svelte-kit", ".turbo", ".vercel", ".angular", ".parcel-cache", ".output"}
+# Folders where coding agents keep installed skills and rules. Their reference text talks about cryptography
+# but is not code the project ships, so scanning it only adds documentation noise.
+AGENT_TOOL_DIRS = {".agents", ".cursor", ".codex", ".gemini", ".windsurf"}
+GENERATED_NAME = re.compile(r"(?i)(\.min\.(js|css)$|_pb2(_grpc)?\.py$|\.pb\.go$|\.generated\.|\.g\.dart$|\.designer\.cs$)")
+GENERATED_HEAD = re.compile(r"(?i)(do not edit|code generated|@generated)")
+# A security word in a function signature a few lines above counts as context for a context-bound rule.
+DECL = re.compile(r"(?i)^\s*((export|async|public|private|protected|static|internal)\s+)*(def|function|func|fn|sub)\b|^\s*(public|private|protected|static|internal)\b[^=]*\(")
+# A line that is only a comment in a code file. Rules for keys still read comments, because a key in a comment is a leak.
+COMMENT_LINE = re.compile(r"^\s*(//|/\*|\*(\s|$)|#(?!\s*(include|import|define|if|ifdef|ifndef|pragma|endif|else|elif|undef)\b|!)|--\s)")
+CODE_EXTS = {g[1:] for g in RL.ALLCODE}
+SKIPPED_CAP = 300
+MAX_BYTES = 2 * 1024 * 1024
+SECRET_FILE_NAMES = {".pgpass", ".netrc", ".git-credentials", "secrets.yml", "secrets.yaml", "secrets.json",
+                     "secrets.properties", "secrets.toml", "terraform.tfstate", "terraform.tfstate.backup"}
+KEYSTORE_EXT = {".p12", ".pfx", ".jks", ".jceks", ".keystore", ".bks"}
+LOCKFILES = {"package.json", "package-lock.json", "composer.lock", "poetry.lock", "cargo.lock", "go.mod", "gemfile.lock", "pom.xml"}
+URL_SKIP_NAMES = {"package-lock.json", "yarn.lock", "composer.lock", "poetry.lock", "cargo.lock", "go.sum",
+                  "gemfile.lock", "pnpm-lock.yaml", "pom.xml"}
+URL_RX = re.compile(r"(?:https?|wss?|grpcs?|postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?|mqtts?|ldaps?|ftps?|sftp|smtps?)://(?:[^\s/@\"']*@)?(?P<host>[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,})(?::\d+)?")
+URL_IGNORE = re.compile(r"(?i)(^|\.)(w3\.org|xmlsoap\.org|schemas\.\w+\.\w+|apache\.org|json-schema\.org|purl\.org|ietf\.org|"
+                        r"cyclonedx\.org|openxmlformats\.org|sun\.com|gnu\.org|localhost|example\.(com|org|net|invalid)|"
+                        r"[a-z0-9-]+\.(local|internal|localhost|example|invalid)|npmjs\.org|pypi\.org|pythonhosted\.org|"
+                        r"golang\.org|crates\.io|rubygems\.org|maven\.org|yarnpkg\.com)$")
+
+CRYPTO_LIBS = {
+    "npm": {"node-forge", "jsonwebtoken", "jose", "bcrypt", "bcryptjs", "argon2", "tweetnacl", "libsodium-wrappers",
+            "crypto-js", "elliptic", "jsrsasign", "node-rsa", "pbkdf2"},
+    "pypi": {"cryptography", "pycryptodome", "pycryptodomex", "pycrypto", "pyjwt", "paramiko", "passlib", "pynacl",
+             "bcrypt", "argon2-cffi", "pyopenssl", "ecdsa", "rsa"},
+    "go": {"golang.org/x/crypto", "github.com/cloudflare/circl", "github.com/golang-jwt/jwt", "filippo.io/edwards25519"},
+    "cargo": {"ring", "rustls", "openssl", "rsa", "p256", "aes-gcm", "chacha20poly1305", "ed25519-dalek", "sha1", "md-5"},
+    "maven": {"org.bouncycastle", "com.google.crypto.tink", "io.jsonwebtoken", "com.auth0"},
+    "rubygems": {"bcrypt", "jwt", "openssl"},
+    "composer": {"firebase/php-jwt", "paragonie/sodium_compat", "phpseclib/phpseclib"},
+}
+# (ecosystem, name, "<" version) or "*" for any version. Source and date: references/detection/supply-chain.md.
+WEAK_LIBS = [("npm", "node-forge", "1.4.1"), ("npm", "jsonwebtoken", "9.0.0"), ("npm", "crypto-js", "4.2.0"), ("pypi", "pycrypto", "*")]
+
+DATA_BY_KIND = {
+    "key-exchange": "Data sent over this channel or wrapped by this key",
+    "public-key": "Data or identities protected by this key pair",
+    "signature": "Authenticity of tokens, certificates, artifacts or messages",
+    "symmetric": "Data encrypted with this key",
+    "hash": "Integrity or fingerprints",
+    "mac": "Integrity of messages",
+    "password-hash": "Stored passwords",
+    "rng": "Keys, tokens or nonces made from this generator",
+    "tls-config": "Traffic on connections that use this setting",
+    "key-material": "Keys or secrets held here",
+    "certificate": "Identity of a server, client or CA",
+    "token": "Sessions or API access",
+    "protocol": "Traffic using this protocol",
+    "config": "Sessions or traffic",
+    "other": "unknown",
+}
+TEST_PATH = re.compile(r"(?i)((^|/)(tests?|__tests__|testdata|spec|specs)/|_test\.(go|py|rb|js|ts|java|rs)$|(^|/)test_[^/]*\.py$|\.(test|spec)\.(js|jsx|ts|tsx|mjs|cjs|mts|cts)$|[A-Za-z]Tests?\.(java|cs|kt)$|\.tftest\.(hcl|json)$|(^|/)(e2e|cypress|__mocks__)/|(^|/)(playwright|vitest|jest|cypress)\.config\.[a-z]+$)")
+GENERIC_ECOS = ("common", "tls-config")
+LIFE_PRIORITY_KINDS = ("key-exchange", "public-key", "tls-config", "protocol")
+
+
+def is_own_skill(folder):
+    """True for a folder that holds this skill's own SKILL.md. When the skill is copied into a project, its rule tables
+    and docs name every weak algorithm on purpose and must not be scanned as the project's code."""
+    try:
+        with open(os.path.join(folder, "SKILL.md"), encoding="utf-8", errors="replace") as fh:
+            head = fh.read(600)
+    except OSError:
+        return False
+    return bool(re.search(r"(?m)^name:\s*encryption-audit\s*$", head))
+
+
+def which_openssl(disabled):
+    if disabled:
+        return None
+    return shutil.which("openssl")
+
+
+def run_openssl(exe, args, data):
+    try:
+        if data is None:
+            p = subprocess.run([exe] + args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        else:
+            p = subprocess.run([exe] + args, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
+        if p.returncode != 0:
+            return None
+        return p.stdout.decode("utf-8", "replace")
+    except Exception:
+        return None
+
+
+def guess_exposure(path):
+    p = path.lower()
+    if re.search(r"(^|[/_.-])(edge|ingress|gateway|cdn|frontend|external|internet|www|dmz)([/_.-]|$)", p):
+        return "public-internet"
+    if re.search(r"(^|[/_.-])(internal|private|mesh|backend|intranet)([/_.-]|$)", p):
+        return "private-network"
+    return "unknown"
+
+
+def looks_like_name(tok):
+    """True for long words and paths that hold no digit (for example an action name). Secrets almost always hold digits."""
+    return not re.search(r"\d", tok) and len(tok) < 80
+
+
+def scrub(line):
+    line = line.strip()
+    line = re.sub(r"[A-Za-z0-9+/=_\-]{24,}", lambda m: m.group(0) if looks_like_name(m.group(0)) else "[redacted]", line)
+    return line[:160]
+
+
+def priority_for(cls, kind, life, incident, override=None):
+    if override:
+        return override
+    if incident or cls == RL.WEAK:
+        return "P1"
+    if cls == RL.QV:
+        if kind in LIFE_PRIORITY_KINDS:
+            return "P2"
+        if kind in ("signature", "certificate"):
+            return "P4" if life == "short" else "P3"
+        if kind == "token":
+            return "P4"
+        return "P3"
+    if cls == RL.UNK:
+        return "review"
+    return "none"
+
+
+def glob_match(rule, base):
+    if any(fnmatch.fnmatch(base, g) for g in rule.excl):
+        return False
+    for g in rule.globs:
+        if g == "*" or fnmatch.fnmatch(base, g):
+            return True
+    return False
+
+
+class Scanner(object):
+    def __init__(self, root, out, no_openssl, extra_skip=(), skip_secrets=False):
+        self.root = os.path.abspath(root)
+        self.out = os.path.abspath(out) if out else None
+        self.openssl = which_openssl(no_openssl)
+        self.openssl_needed = False
+        self.raw = []
+        self.third = {}
+        self.extra_skip = set(extra_skip)
+        self.skip_secrets = skip_secrets
+        self.file_rules = {}
+        self.line_rules = [r for r in RL.RULES if "__file_only__" not in r.globs and "__derived__" not in r.globs]
+        self.skipped = []
+        self.only = None  # set of relative paths when --since is used
+        self.today = datetime.date.today()
+        self.ignore_entries = []
+        self.baseline = None
+        self.state_key = None
+
+    def skip(self, rel, reason):
+        if not any(s["path"] == rel for s in self.skipped):
+            self.skipped.append({"path": rel, "reason": reason})
+
+    # ------------------------------------------------------------ walking
+    def files(self):
+        """Returns a list of (chunk, path). A chunk is a top-level folder, or '.' for files in the root."""
+        out = []
+        for d, dirs, names in os.walk(self.root):
+            keep = []
+            for x in sorted(dirs):
+                full = os.path.join(d, x)
+                if os.path.islink(full):
+                    self.skip(self.rel(full), "symbolic link (never followed)")
+                    continue
+                if x in SKIP_DIRS or x in self.extra_skip or (self.out and os.path.abspath(full) == self.out):
+                    continue
+                if is_own_skill(full):
+                    self.skip(self.rel(full) + "/", "this skill's own files")
+                    continue
+                if x in VENDORED_DIRS:
+                    self.skip(self.rel(full) + "/", "vendored or generated folder")
+                    continue
+                if x in AGENT_TOOL_DIRS or (x == "skills" and os.path.basename(d) == ".claude"):
+                    self.skip(self.rel(full) + "/", "coding-agent skills and rules folder (not project code)")
+                    continue
+                keep.append(x)
+            dirs[:] = keep
+            for n in sorted(names):
+                p = os.path.join(d, n)
+                rel = self.rel(p)
+                if os.path.islink(p):
+                    self.skip(rel, "symbolic link (never followed)")
+                    continue
+                if self.only is not None and rel not in self.only:
+                    continue
+                if self.skip_secrets and is_secret_name(rel):
+                    self.skip(rel, "secret-looking file name (never opened: --skip-secret-files)")
+                    continue
+                chunk = rel.split("/")[0] if "/" in rel else "."
+                out.append((chunk, p))
+        out.sort(key=lambda t: (t[0], self.rel(t[1])))
+        return out
+
+    def rel(self, p):
+        return os.path.relpath(p, self.root).replace(os.sep, "/")
+
+    # ------------------------------------------------------------ add finding
+    def add(self, rule, rel, line, m=None, text_line="", over=None, details=None, flags=()):
+        over = over or {}
+        cls = over.get("cls", rule.cls)
+        kind = over.get("kind", rule.kind)
+        algo = over.get("algo", rule.algo)
+        bits = over.get("bits")
+        if bits is None and m is not None:
+            gd = m.groupdict()
+            for k in ("bits", "bits2", "bits3"):
+                if gd.get(k):
+                    bits = int(gd[k])
+                    break
+        if bits is not None and cls == RL.QV and bits in RL.WEAK_BITS and rule.mapper is None:
+            cls = RL.WEAK
+        life = over.get("life", rule.life)
+        fl = list(rule.flags) + list(flags) + list(over.get("flags", []))
+        incident = "possible-incident" in fl
+        if TEST_PATH.search(rel) and not incident:
+            fl.append("test-code")  # test code: still reported, but it does not fail --ci unless --include-tests is given
+        fam = over.get("fam", rule.fam)
+        d = dict(details or {})
+        if rule.sens:
+            ev = "[redacted]"
+        else:
+            ev = scrub(text_line)
+        self.raw.append(dict(
+            rule_id=rule.id, file=rel, line=line, ecosystem=rule.eco,
+            purpose=rule.purpose, kind=kind, algorithm=algo, key_size=bits, cls=cls,
+            data_protected=DATA_BY_KIND.get(kind, "unknown"), data_lifetime="unknown", controlled_by="user",
+            exposure=guess_exposure(rel),
+            priority=("review" if "doc-claim" in fl and cls != RL.UNK else priority_for(cls, kind, life, incident, rule.prio)),
+            confidence=over.get("conf", rule.conf), fix=over.get("fix", rule.fix), evidence=ev, flags=sorted(set(fl)),
+            details=d, _cat=rule.cat, _fam=fam))
+
+    # ------------------------------------------------------------ main loop
+    def save_state(self, done, complete):
+        if not self.out:
+            return
+        os.makedirs(self.out, exist_ok=True)
+        st = {"key": self.state_key, "done": done, "complete": complete, "raw": self.raw,
+              "third": {h: sorted(v) for h, v in self.third.items()}, "skipped": self.skipped,
+              "openssl_needed": self.openssl_needed}
+        tmp = os.path.join(self.out, "state.json.tmp")
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(st, fh)
+        os.replace(tmp, os.path.join(self.out, "state.json"))
+
+    def scan(self, resume=False, stop_after=None):
+        """Scans folder by folder. Progress is saved in <out>/state.json after each folder."""
+        items = self.files()
+        chunks = []
+        for c, _p in items:
+            if c not in chunks:
+                chunks.append(c)
+        done = []
+        state_file = os.path.join(self.out, "state.json") if self.out else None
+        if resume and state_file and os.path.exists(state_file):
+            try:
+                with open(state_file, encoding="utf-8") as fh:
+                    st = json.load(fh)
+            except (OSError, ValueError):
+                st = {}
+            if st.get("key") == self.state_key:
+                done = list(st["done"])
+                self.raw = st["raw"]
+                self.third = {h: set(v) for h, v in st["third"].items()}
+                for s in st["skipped"]:
+                    self.skip(s["path"], s["reason"])
+                self.openssl_needed = st["openssl_needed"]
+        count = 0
+        for c in chunks:
+            if c in done:
+                continue
+            for cc, p in items:
+                if cc == c:
+                    self.scan_file(p)
+            done.append(c)
+            count += 1
+            self.save_state(done, False)
+            if stop_after and count >= stop_after and len(done) < len(chunks):
+                raise Incomplete("stopped after %d folder(s); run again with --resume" % len(done))
+        self.save_state(done, True)
+        self.docs_mismatch()
+        return self.finish()
+
+    def scan_file(self, path):
+        base = os.path.basename(path).lower()
+        rel = self.rel(path)
+        ext = os.path.splitext(base)[1]
+        # files we only note, never read
+        is_env = base in (".env", ".envrc") or base.startswith(".env.") or base.endswith(".env")
+        if (is_env and not base.endswith((".example", ".sample", ".template", ".dist"))) \
+                or base in SECRET_FILE_NAMES or (base == "credentials" and "/.aws/" in "/" + rel):
+            self.add(RL.RULE_BY_ID["SM-SECRET-FILE"], rel, 0, details={"note": "contents not read"})
+            return
+        if GENERATED_NAME.search(base):
+            self.skip(rel, "generated file")
+            return
+        try:
+            size = os.path.getsize(path)
+            if size > MAX_BYTES and ext not in KEYSTORE_EXT:
+                self.skip(rel, "larger than 2 MB (not read; use --path to scan it on its own if needed)")
+                return
+            with open(path, "rb") as fh:
+                data = fh.read(MAX_BYTES)
+        except OSError:
+            self.skip(rel, "could not be read")
+            return
+        if ext in KEYSTORE_EXT:
+            self.add(RL.RULE_BY_ID["KEY-KEYSTORE-FILE"], rel, 0, details={"extension": ext})
+            return
+        binary = b"\x00" in data[:8000]
+        if binary:
+            if ext in (".der",):
+                self.der_file(path, rel, data)
+            else:
+                self.skip(rel, "binary file")
+            return
+        text = data.decode("utf-8", "replace")
+        lines = text.splitlines()
+        if GENERATED_HEAD.search("\n".join(lines[:5])):
+            self.skip(rel, "generated file")
+            return
+        if base == "dockerfile" or base.endswith(".dockerfile"):
+            pass
+        if base in LOCKFILES or base.startswith("requirements") and base.endswith(".txt"):
+            self.lockfile(base, rel, text)
+        ctx_cache = {}
+        applicable = [r for r in self.line_rules if glob_match(r, base)]
+        for r in applicable:
+            if r.ctx_file is not None:
+                ctx_cache[r.id] = bool(r.ctx_file.search(text))
+        is_code = ext in CODE_EXTS
+        for i, ln in enumerate(lines, 1):
+            if len(ln) > 2000:
+                continue
+            comment = is_code and bool(COMMENT_LINE.match(ln))
+            for r in applicable:
+                if comment and not r.sens and r.kind != "key-material" and r.eco not in ("keys-certs", "secret-managers"):
+                    continue
+                if r.ctx_file is not None and not ctx_cache.get(r.id):
+                    continue
+                m = r.rx.search(ln)
+                if not m:
+                    continue
+                if r.neg is not None and r.neg.search(ln):
+                    continue
+                if r.ctx is not None and not r.ctx.search(ln) and not r.ctx.search("\n".join(x for x in lines[max(0, i - 4):i - 1] if DECL.search(x))):
+                    continue
+                over = {}
+                gd = m.groupdict()
+                if gd.get("fam"):
+                    over["fam"] = {"argon2id": "argon2"}.get(gd["fam"].lower(), gd["fam"].lower())
+                if r.mapper is not None:
+                    mo = r.mapper(m, r)
+                    if mo is None:
+                        continue
+                    over.update(mo)
+                if r.id == "KEY-CERT":
+                    self.cert(r, rel, i, lines)
+                    continue
+                if r.id == "KEY-PUBLIC":
+                    self.pubkey(r, rel, i, lines, m)
+                    continue
+                if r.id == "KEY-PRIVATE-INLINE":
+                    kt = (m.group("ktype") or "").strip() or "unspecified"
+                    self.add(r, rel, i, m, ln, over, details={"key_type": kt})
+                    continue
+                if r.id == "KEY-SSH-PUB-RSA":
+                    bits = self.ssh_rsa_bits(m.group("blob"))
+                    over = {"bits": bits}
+                    if bits and bits < 2048:
+                        over["cls"] = RL.WEAK
+                if r.id == "KEY-PGP-PUBLIC":
+                    pass
+                self.add(r, rel, i, m, ln, over)
+            if base not in URL_SKIP_NAMES and not self.is_doc(base):
+                for um in URL_RX.finditer(ln):
+                    host = um.group("host").lower().rstrip(".")
+                    if URL_IGNORE.search(host):
+                        continue
+                    ent = self.third.setdefault(host, set())
+                    ent.add(rel)
+
+    @staticmethod
+    def is_doc(base):
+        return any(fnmatch.fnmatch(base, g) for g in RL.DOCS)
+
+    # ------------------------------------------------------------ keys and certs
+    def ssh_rsa_bits(self, blob):
+        try:
+            raw = base64.b64decode(blob + "=" * (-len(blob) % 4))
+            parts = []
+            pos = 0
+            while pos + 4 <= len(raw) and len(parts) < 3:
+                n = int.from_bytes(raw[pos:pos + 4], "big")
+                parts.append(raw[pos + 4:pos + 4 + n])
+                pos += 4 + n
+            if len(parts) == 3:
+                return int.from_bytes(parts[2], "big").bit_length()
+        except Exception:
+            pass
+        return None
+
+    def pem_block(self, lines, start):
+        out = [lines[start - 1]]
+        for ln in lines[start:start + 200]:
+            out.append(ln)
+            if ln.startswith("-----END"):
+                break
+        return "\n".join(out) + "\n"
+
+    def cert(self, rule, rel, line, lines):
+        pem = self.pem_block(lines, line)
+        self.cert_common(rule, rel, line, pem.encode(), "pem")
+
+    def der_file(self, path, rel, data):
+        self.cert_common(RL.RULE_BY_ID["KEY-DER-FILE"], rel, 0, data, "der", path)
+
+    def cert_common(self, rule, rel, line, blob, form, src_path=None):
+        if not self.openssl:
+            self.openssl_needed = True
+            self.add(rule, rel, line, None, "", {"cls": RL.UNK}, details={"openssl": "not installed"})
+            return
+        args = ["x509", "-noout", "-subject", "-issuer", "-enddate", "-text"]
+        if form == "der":
+            # Binary data does not survive a pipe with some Windows builds of openssl, so let openssl read the file itself.
+            # The file is never copied. Output is parsed here and never printed.
+            args += ["-inform", "der", "-in", src_path]
+            blob = None
+        out = run_openssl(self.openssl, args, blob)
+        if out is None:
+            self.add(rule, rel, line, None, "", {"cls": RL.UNK, "conf": "Low"}, details={"openssl": "could not parse"})
+            return
+        g = lambda rx: (re.search(rx, out, re.M).group(1).strip() if re.search(rx, out, re.M) else None)  # noqa: E731
+        sig = g(r"Signature Algorithm:\s*(\S+)")
+        keyalg = g(r"Public Key Algorithm:\s*(\S+)")
+        bits = g(r"Public-Key:\s*\((\d+) bit\)")
+        bits = int(bits) if bits else None
+        subj = g(r"^subject=\s*(.+)$")
+        iss = g(r"^issuer=\s*(.+)$")
+        enddate = g(r"^notAfter=(.+)$")
+        is_ca = bool(re.search(r"CA:TRUE", out))
+        cls = RL.QV
+        algo = keyalg or "unknown"
+        if keyalg and re.search(r"(?i)ml-dsa|slh-dsa|ml-kem", keyalg):
+            cls = RL.PQ
+        elif sig and re.search(r"(?i)md5|sha1", sig):
+            cls = RL.WEAK
+        elif bits and bits < 2048 and keyalg and "rsa" in keyalg.lower():
+            cls = RL.WEAK
+        det = {"not_after": enddate, "issuer": iss, "subject": subj, "signature_algorithm": sig,
+               "self_signed": "yes" if (subj and subj == iss) else "no", "is_ca": "yes" if is_ca else "no"}
+        self.add(rule, rel, line, None, "-----BEGIN CERTIFICATE-----" if form == "pem" else "", {
+            "cls": cls, "algo": algo, "bits": bits, "kind": "certificate"}, details=det, flags=[])
+
+    def pubkey(self, rule, rel, line, lines, m):
+        pem = self.pem_block(lines, line)
+        if not self.openssl:
+            self.openssl_needed = True
+            algo = "RSA" if (m.group("ktype") or "").strip() == "RSA" else "unknown"
+            self.add(rule, rel, line, m, "", {"cls": RL.QV if algo == "RSA" else RL.UNK, "algo": algo},
+                     details={"openssl": "not installed"})
+            return
+        if (m.group("ktype") or "").strip() == "RSA":
+            out = run_openssl(self.openssl, ["rsa", "-RSAPublicKey_in", "-noout", "-text"], pem.encode())
+        else:
+            out = run_openssl(self.openssl, ["pkey", "-pubin", "-noout", "-text"], pem.encode())
+        if out is None:
+            self.add(rule, rel, line, m, "", {"cls": RL.UNK, "conf": "Low"}, details={"openssl": "could not parse"})
+            return
+        bits = re.search(r"(\d+) bit", out)
+        bits = int(bits.group(1)) if bits else None
+        up = out.upper()
+        cls, algo = RL.QV, "unknown"
+        if re.search(r"ML-DSA|ML-KEM|SLH-DSA", up):
+            cls, algo = RL.PQ, "PQ key"
+        elif re.search(r"ED25519|ED448|X25519|X448", up):
+            algo = re.search(r"(ED25519|ED448|X25519|X448)", up).group(1)
+        elif "ASN1 OID" in out or "NIST CURVE" in up:
+            algo = "EC"
+        elif "MODULUS" in up or "RSA" in up:
+            algo = "RSA"
+            if bits and bits < 2048:
+                cls = RL.WEAK
+        self.add(rule, rel, line, m, "", {"cls": cls, "algo": algo, "bits": bits, "conf": "High"})
+
+    # ------------------------------------------------------------ lockfiles
+    @staticmethod
+    def vtuple(v):
+        return tuple(int(x) for x in re.findall(r"\d+", v)[:4])
+
+    def lib_entry(self, rel, eco, name, ver, line):
+        # name matching below; line number is passed in by the caller
+        if name.lower() not in CRYPTO_LIBS.get(eco, set()) and not any(
+                name.lower().startswith(p) for p in CRYPTO_LIBS.get(eco, set()) if eco == "maven"):
+            return
+        weak = False
+        for e, n, lim in WEAK_LIBS:
+            if e == eco and n == name.lower():
+                if lim == "*":
+                    weak = True
+                elif ver and self.vtuple(ver) < self.vtuple(lim):
+                    weak = True
+        rid = "SC-LIB-WEAK" if weak else "SC-LIB"
+        self.add(RL.RULE_BY_ID[rid], rel, line, None, "", {"algo": name + " " + (ver or "unpinned")},
+                 details={"library": name, "version": ver or "unpinned", "ecosystem": eco})
+
+    def lockfile(self, base, rel, text):
+        lines = text.splitlines()
+
+        def find(name):
+            for i, ln in enumerate(lines, 1):
+                if name in ln:
+                    return i
+            return 1
+        try:
+            if base == "package.json":
+                j = json.loads(text)
+                for sect in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+                    for n, spec in sorted((j.get(sect) or {}).items()):
+                        mm = re.match(r"^[\^~>=<v\s]*([0-9]+(?:\.[0-9]+){0,2})", spec if isinstance(spec, str) else "")
+                        self.lib_entry(rel, "npm", n, mm.group(1) if mm else None, find('"' + n + '"'))
+            elif base == "package-lock.json":
+                j = json.loads(text)
+                seen = {}
+                for k, v in (j.get("packages") or {}).items():
+                    if k:
+                        seen[k.split("node_modules/")[-1]] = v.get("version")
+                for k, v in (j.get("dependencies") or {}).items():
+                    seen.setdefault(k, v.get("version"))
+                for n in sorted(seen):
+                    self.lib_entry(rel, "npm", n, seen[n], find("node_modules/" + n + '"') if find("node_modules/" + n + '"') > 1 else find('"' + n + '"'))
+            elif base == "composer.lock":
+                j = json.loads(text)
+                for p in j.get("packages", []):
+                    self.lib_entry(rel, "composer", p.get("name", ""), (p.get("version") or "").lstrip("v"), find(p.get("name", "?")))
+            elif base in ("cargo.lock", "poetry.lock"):
+                eco = "cargo" if base == "cargo.lock" else "pypi"
+                for mm in re.finditer(r'name = "([^"]+)"\s*\nversion = "([^"]+)"', text):
+                    self.lib_entry(rel, eco, mm.group(1), mm.group(2), text[:mm.start()].count("\n") + 1)
+            elif base == "go.mod":
+                for i, ln in enumerate(lines, 1):
+                    mm = re.match(r"\s*(?:require\s+)?([\w./~-]+)\s+(v[\w.+-]+)", ln)
+                    if mm:
+                        self.lib_entry(rel, "go", mm.group(1), mm.group(2), i)
+            elif base == "gemfile.lock":
+                for i, ln in enumerate(lines, 1):
+                    mm = re.match(r"^\s{4}([\w-]+) \(([\w.]+)\)", ln)
+                    if mm:
+                        self.lib_entry(rel, "rubygems", mm.group(1), mm.group(2), i)
+            elif base == "pom.xml":
+                for mm in re.finditer(r"<groupId>([^<]+)</groupId>\s*<artifactId>[^<]+</artifactId>\s*<version>([^<]+)</version>", text):
+                    self.lib_entry(rel, "maven", mm.group(1).strip(), mm.group(2).strip(), text[:mm.start()].count("\n") + 1)
+            elif base.startswith("requirements"):
+                pinned = False
+                for i, ln in enumerate(lines, 1):
+                    mm = re.match(r"^\s*([A-Za-z0-9_.-]+)\s*(==|>=|~=)\s*([\w.]+)", ln)
+                    if mm:
+                        pinned = pinned or mm.group(2) == "=="
+                        self.lib_entry(rel, "pypi", mm.group(1), mm.group(3) if mm.group(2) == "==" else None, i)
+                if pinned and "--hash=" not in text:
+                    self.add(RL.RULE_BY_ID["SC-NOHASH"], rel, 1, None, "")
+        except (ValueError, KeyError, AttributeError):
+            pass
+
+    # ------------------------------------------------------------ docs vs code
+    def docs_mismatch(self):
+        claims = [f for f in self.raw if "doc-claim" in f["flags"]]
+        code = [f for f in self.raw if "doc-claim" not in f["flags"]]
+        mism = {}
+        code_fams = {}
+        for f in code:
+            if f["_cat"]:
+                code_fams.setdefault(f["_cat"], set()).add(f["_fam"])
+        for c in claims:
+            cat, fam = c["_cat"], c["_fam"]
+            note = None
+            if cat == "pw":
+                cf = code_fams.get("pw", set())
+                if cf and fam not in cf:
+                    note = "Docs say %s. Code uses %s." % (fam or "a strong password hash", ", ".join(sorted(x for x in cf if x)))
+            elif cat == "tls" and c["_fam"] == "tls-modern":
+                if "tls-legacy" in code_fams.get("tls", set()):
+                    note = "Docs claim TLS 1.2 or higher. Code or config allows older versions."
+            elif cat == "sym" and c["_fam"] == "sym-aead":
+                if "sym-weak" in code_fams.get("sym", set()):
+                    note = "Docs claim authenticated AES. Code uses a weak cipher or mode."
+            elif cat == "pq":
+                if not any(x["cls"] == RL.PQ for x in code):
+                    note = "Docs claim post-quantum protection. No post-quantum algorithm was found in code or config."
+            if note:
+                mism[(c["file"], c["line"], cat)] = note
+        for (rel, line, cat), note in sorted(mism.items()):
+            self.add(RL.RULE_BY_ID["DOC-MISMATCH"], rel, line, None, "", details={"category": cat, "detail": note})
+
+    # ------------------------------------------------------------ output
+    def finish(self):
+        seen = set()
+        uniq = []
+        for f in self.raw:
+            k = (f["file"], f["line"], f["rule_id"], f["algorithm"])
+            if k in seen:
+                continue
+            seen.add(k)
+            uniq.append(f)
+        # Drop a generic duplicate when a language rule already reports the same thing on the same line.
+        grp = {}
+        for f in uniq:
+            grp.setdefault((f["file"], f["line"], f["cls"], f["kind"]), []).append(f)
+        drop = set()
+        for fs in grp.values():
+            if len(fs) > 1 and any(x["ecosystem"] not in GENERIC_ECOS for x in fs):
+                drop.update(id(x) for x in fs if x["ecosystem"] in GENERIC_ECOS)
+        specific_tls = {(f["file"], f["line"]) for f in uniq if f["kind"] == "tls-config" and f["ecosystem"] not in GENERIC_ECOS}
+        for f in uniq:
+            if f["ecosystem"] == "tls-config" and (f["file"], f["line"]) in specific_tls:
+                drop.add(id(f))
+        weak_at = {(f["file"], f["line"], f["kind"]) for f in uniq if f["cls"] == RL.WEAK}
+        for f in uniq:
+            if f["cls"] == RL.QV and f["kind"] in ("public-key", "key-exchange") and (f["file"], f["line"], f["kind"]) in weak_at:
+                drop.add(id(f))
+        uniq = [f for f in uniq if id(f) not in drop]
+        uniq.sort(key=lambda f: (f["file"], f["line"], f["rule_id"], f["algorithm"]))
+        findings = []
+        occ = {}
+        for n, f in enumerate(uniq, 1):
+            d = {k: v for k, v in f.items() if not k.startswith("_")}
+            d["class"] = d.pop("cls")
+            key = (d["rule_id"], d["file"], d["algorithm"])
+            occ[key] = occ.get(key, 0) + 1
+            fp = hashlib.sha1(("%s|%s|%s|%d" % (key + (occ[key],))).encode("utf-8")).hexdigest()[:12]
+            d["role"] = ROLE_BY_KIND.get(d["kind"], "other")
+            d["compliance"] = CM.refs_for(d["class"], d["kind"])
+            d["fingerprint"] = fp
+            d["id"] = "F-%04d" % n
+            d = dict([("id", d.pop("id"))] + list(d.items()))
+            if not d["details"]:
+                del d["details"]
+            findings.append(d)
+        findings, ignored, expired = self.apply_ignore(findings)
+        baseline_info = self.apply_baseline(findings, ignored)
+        by_class, by_prio = {}, {}
+        for f in findings:
+            by_class[f["class"]] = by_class.get(f["class"], 0) + 1
+            by_prio[f["priority"]] = by_prio.get(f["priority"], 0) + 1
+        unknowns = []
+        if any(f["kind"] in LIFE_PRIORITY_KINDS and f["class"] in (RL.QV, RL.WEAK) for f in findings):
+            unknowns.append({"what": "How long the data behind each key-exchange or TLS finding must stay secret",
+                             "settled_by": "Ask the data owners, or check retention and legal-hold rules"})
+        if any(f["exposure"] == "unknown" for f in findings):
+            unknowns.append({"what": "Whether an attacker can record the traffic for findings with exposure 'unknown'",
+                             "settled_by": "Check network diagrams, or run --test live checks on hosts you list in --hosts"})
+        if self.openssl_needed:
+            unknowns.append({"what": "Type, size and expiry of certificates and public keys (openssl not available)",
+                             "settled_by": "Install openssl, then run the scan again"})
+        if self.skipped:
+            unknowns.append({"what": "Files and folders that were skipped (%d). See the skipped list" % len(self.skipped),
+                             "settled_by": "Scan them on their own with --path if they hold your own code"})
+        unknowns.append({"what": "Crypto set by vendors, cloud consoles or runtime settings that are not in files",
+                         "settled_by": "Check vendor docs (see references/standards-and-vendors.md), or run --test live checks"})
+        third = [{"host": h, "controlled_by": "vendor", "files": sorted(fs),
+                  "note": "The vendor controls the crypto on its side. You control the client settings."}
+                 for h, fs in sorted(self.third.items())]
+        commit = git_commit(self.root)
+        skipped = sorted(self.skipped, key=lambda s: s["path"])
+        doc = {"schema_version": "1.1", "tool": "encryption-audit " + SKILL_VERSION, "commit": commit, "scan_root": ".",
+               "summary": {"total": len(findings), "by_class": by_class, "by_priority": by_prio,
+                           "ignored": len(ignored), "ignore_expired": len(expired)},
+               "findings": findings, "ignored": ignored, "ignore_expired": expired,
+               "skipped_total": len(skipped), "skipped": skipped[:SKIPPED_CAP],
+               "third_parties": third, "unknowns": unknowns}
+        if baseline_info:
+            doc["baseline"] = baseline_info
+        return doc
+
+    # ------------------------------------------------------------ ignore file and baseline
+    def apply_ignore(self, findings):
+        entries = self.ignore_entries or []
+        today = self.today
+        active, ignored = [], []
+        expired = {}
+        for f in findings:
+            hit = None
+            for i, e in enumerate(entries):
+                if not entry_matches(e, f):
+                    continue
+                if e["expires"] < today.isoformat():
+                    expired.setdefault(i, {"entry": e, "matched": []})["matched"].append(f["id"])
+                    continue
+                hit = e
+                break
+            if hit is None:
+                active.append(f)
+            else:
+                g = dict(f)
+                g["ignore"] = {"reason": hit["reason"], "owner": hit["owner"], "expires": hit["expires"]}
+                ignored.append(g)
+        exp = [{"reason": v["entry"]["reason"], "owner": v["entry"]["owner"], "expires": v["entry"]["expires"],
+                "matched": v["matched"], "entry": v["entry"].get("id") or v["entry"].get("pattern")}
+               for _i, v in sorted(expired.items())]
+        return active, ignored, exp
+
+    def apply_baseline(self, findings, ignored):
+        if self.baseline is None:
+            return None
+        base = self.baseline
+        now = {f["fingerprint"] for f in findings} | {f["fingerprint"] for f in ignored}
+        new = 0
+        for f in findings:
+            f["status"] = "existing" if f["fingerprint"] in base else "new"
+            new += f["status"] == "new"
+        return {"new": new, "existing": len(findings) - new, "fixed": len(base - now)}
+
+
+ROLE_BY_KIND = {"key-exchange": "key-exchange", "tls-config": "key-exchange", "protocol": "key-exchange",
+                "public-key": "public-key-unspecified", "signature": "signature", "certificate": "signature",
+                "token": "signature", "symmetric": "symmetric", "mac": "symmetric", "key-material": "symmetric",
+                "hash": "hash", "password-hash": "hash", "rng": "other", "config": "other", "other": "other"}
+
+
+class Incomplete(Exception):
+    pass
+
+
+def git_commit(root):
+    try:
+        p = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=10)
+        if p.returncode == 0:
+            return p.stdout.decode().strip()
+    except Exception:
+        pass
+    return None
+
+
+def entry_matches(e, f):
+    if "id" in e:
+        return e["id"] == f["fingerprint"]
+    pat = e["pattern"]
+    if "rule_id" in pat and pat["rule_id"] != f["rule_id"]:
+        return False
+    if "file" in pat and not fnmatch.fnmatch(f["file"], pat["file"]):
+        return False
+    return True
+
+
+DATE_RX = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def load_ignore(path):
+    """Reads the ignore file (JSON). Raises ValueError with a plain message if it is not valid."""
+    with open(path, encoding="utf-8") as fh:
+        j = json.load(fh)
+    if not isinstance(j, dict) or j.get("version") != 1 or not isinstance(j.get("entries"), list):
+        raise ValueError("ignore file must be an object with version 1 and an entries list")
+    for n, e in enumerate(j["entries"], 1):
+        if not isinstance(e, dict):
+            raise ValueError("entry %d is not an object" % n)
+        for k in ("reason", "owner", "expires"):
+            if not isinstance(e.get(k), str) or not e[k].strip():
+                raise ValueError("entry %d needs a non-empty %s" % (n, k))
+        if not DATE_RX.match(e["expires"]):
+            raise ValueError("entry %d: expires must look like YYYY-MM-DD" % n)
+        if ("id" in e) == ("pattern" in e):
+            raise ValueError("entry %d needs exactly one of id or pattern" % n)
+        if "pattern" in e and not (isinstance(e["pattern"], dict) and (set(e["pattern"]) & {"rule_id", "file"})
+                                   and set(e["pattern"]) <= {"rule_id", "file"}):
+            raise ValueError("entry %d: pattern needs rule_id and/or file" % n)
+    return j["entries"]
+
+
+def suggest_ignore(doc):
+    """Groups the active findings by (rule, file) as DRAFT ignore entries for a human to review.
+    reason, owner and expires are left empty on purpose: the file is not loadable as an ignore file until a person
+    fills them in, so nothing is ever ignored by accident. Nothing is offered for a file that holds a possible incident (a private key in the repo)."""
+    groups = {}
+    incident_files = {f["file"] for f in doc["findings"] if "possible-incident" in f["flags"]}
+    for f in doc["findings"]:
+        if f["file"] in incident_files:
+            continue  # nothing is offered for a file that holds a possible incident: fix that file first
+        g = groups.setdefault((f["rule_id"], f["file"]), {"lines": [], "classes": set(), "prio": set(), "flags": set()})
+        g["lines"].append(f["line"])
+        g["classes"].add(f["class"])
+        g["prio"].add(f["priority"])
+        g["flags"].update(f["flags"])
+    entries = []
+    for (rule_id, file), g in sorted(groups.items()):
+        entries.append({"pattern": {"rule_id": rule_id, "file": file}, "count": len(g["lines"]),
+                        "class": sorted(g["classes"]), "priority": sorted(g["prio"]), "flags": sorted(g["flags"]),
+                        "example_lines": sorted(g["lines"])[:5], "reason": "", "owner": "", "expires": ""})
+    return {"kind": "suggested-ignore", "version": 1,
+            "how_to_use": ("DRAFT. Review each entry with the people who own the code. Copy an entry you accept into "
+                           ".encryption-audit-ignore and fill in reason, owner and expires (months, not years). "
+                           "Delete the keys count, class, priority, flags and example_lines before saving. "
+                           "Never ignore a finding you have not understood."),
+            "entries": entries}
+
+
+def evaluate(doc, fail_on, include_tests=False):
+    """Pass or fail for --ci. Decided only by this function, never by an agent.
+    Claims found in docs and findings in test code are reported but do not fail the build
+    (test code only with --include-tests)."""
+    counted = [f for f in doc["findings"] if ("status" not in f or f["status"] == "new")
+               and "doc-claim" not in f["flags"] and (include_tests or "test-code" not in f["flags"])]
+    weak = [f for f in counted if f["class"] == RL.WEAK]
+    qv = [f for f in counted if f["class"] == RL.QV]
+    hit = weak if fail_on == "weak" else weak + qv  # new-qv and qv are the same: only new findings count with a baseline
+    return (1 if hit else 0), len(weak), len(qv)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="encryption-audit scanner (read-only)")
+    ap.add_argument("folder")
+    ap.add_argument("--out", default=".encryption-audit")
+    ap.add_argument("--no-openssl", action="store_true")
+    ap.add_argument("--skip-secret-files", action="store_true",
+                    help="never open files whose names look like secrets (env files, keys, credentials); list them as skipped")
+    ap.add_argument("--suggest-ignore", action="store_true",
+                    help="also write suggested-ignore.json: draft ignore entries (reason, owner and expiry left empty) for a person to review")
+    ap.add_argument("--skip-dir", action="append", default=[])
+    ap.add_argument("--ci", action="store_true", help="non-interactive; exit 1 if findings reach --fail-on")
+    ap.add_argument("--fail-on", choices=("weak", "new-qv", "qv"), default="weak")
+    ap.add_argument("--baseline", default=None, help="an earlier findings.json; only new findings count")
+    ap.add_argument("--since", default=None, help="scan only files changed since this git ref")
+    ap.add_argument("--include-tests", action="store_true", help="with --ci, also count findings in test code")
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--stop-after", type=int, default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--ignore-file", default=None)
+    ap.add_argument("--today", default=None, help=argparse.SUPPRESS)
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:
+        return 2 if e.code else 0
+    if not os.path.isdir(a.folder):
+        print("error: folder not found: %s" % a.folder, file=sys.stderr)
+        return 2
+    sc = Scanner(a.folder, a.out, a.no_openssl, a.skip_dir, a.skip_secret_files)
+    try:
+        sc.today = datetime.date(*[int(x) for x in a.today.split("-")]) if a.today else datetime.date.today()
+        ig = a.ignore_file or os.path.join(sc.root, ".encryption-audit-ignore")
+        sc.ignore_entries = load_ignore(ig) if os.path.exists(ig) else []
+        sc.baseline = None
+        if a.baseline:
+            with open(a.baseline, encoding="utf-8") as fh:
+                b = json.load(fh)
+            sc.baseline = {f["fingerprint"] for f in b.get("findings", []) + b.get("ignored", [])}
+        if a.since:
+            p = subprocess.run(["git", "-C", sc.root, "diff", "--name-only", "--relative", a.since, "--", "."],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            if p.returncode != 0:
+                print("error: git could not read ref %s" % a.since, file=sys.stderr)
+                return 2
+            sc.only = set(p.stdout.decode("utf-8", "replace").split("\n")) - {""}
+        sc.state_key = hashlib.sha1(("%s|%s|%s" % (git_commit(sc.root), sc.root, a.since)).encode()).hexdigest()
+    except (ValueError, OSError) as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    try:
+        doc = sc.scan(resume=a.resume, stop_after=a.stop_after)
+    except Incomplete as e:
+        print(str(e))
+        return 0
+    os.makedirs(a.out, exist_ok=True)
+    for name, obj in (("findings.json", doc), ("cbom.json", cbom_lib.build_cbom(doc)), ("results.sarif", sarif_lib.build_sarif(doc))):
+        with open(os.path.join(a.out, name), "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(obj, fh, indent=2)
+            fh.write("\n")
+    if a.suggest_ignore:
+        sg = suggest_ignore(doc)
+        with open(os.path.join(a.out, "suggested-ignore.json"), "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(sg, fh, indent=2)
+            fh.write("\n")
+        print("suggested-ignore.json: %d draft entr%s to review (nothing was ignored)" % (
+            len(sg["entries"]), "y" if len(sg["entries"]) == 1 else "ies"))
+    s = doc["summary"]
+    print("findings: %d  by class: %s  by priority: %s  ignored: %d  skipped: %d" % (
+        s["total"], s["by_class"], s["by_priority"], s["ignored"], doc["skipped_total"]))
+    if doc.get("baseline"):
+        print("baseline: %(new)d new, %(existing)d existing, %(fixed)d fixed" % doc["baseline"])
+    if s["ignore_expired"]:
+        print("note: %d ignore entr%s expired and the findings are reported again" % (s["ignore_expired"], "y has" if s["ignore_expired"] == 1 else "ies have"))
+    if a.ci:
+        code, nweak, nqv = evaluate(doc, a.fail_on, a.include_tests)
+        print("ci: %s (fail-on %s; counted: %d WEAK, %d QUANTUM-VULNERABLE%s)" % (
+            "FAIL" if code else "pass", a.fail_on, nweak, nqv, ", new only" if sc.baseline is not None else ""))
+        return code
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

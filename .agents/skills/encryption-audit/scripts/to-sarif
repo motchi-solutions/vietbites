@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Makes a SARIF 2.1.0 log from findings.json. Read-only. No network.
+Usage: to-sarif <findings.json> [--out results.sarif]"""
+import argparse
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sarif_lib  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("findings")
+    ap.add_argument("--out", default=None)
+    a = ap.parse_args()
+    try:
+        with open(a.findings, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        text = json.dumps(sarif_lib.build_sarif(doc), indent=2) + "\n"
+    except (OSError, ValueError, KeyError) as e:
+        print("error: %s" % e, file=sys.stderr)
+        return 2
+    if a.out:
+        with open(a.out, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
