@@ -18,7 +18,7 @@
         "clsx": "^2.1.1",
         "dotenv": "^18.0.10",
         "hamburger-react": "^2.5.2",
-        "next": "^16.4.6",
+        "next": "^16.5.0",
         "node-fetch": "^3.3.2",
         "qrcode.react": "^4.2.0",
         "react": "19.3.1",
@@ -35,7 +35,7 @@
         "@typescript/native": "npm:typescript@^7.0.2",
         "babel-plugin-react-compiler": "1.0.0",
         "eslint": "^10.16.0",
-        "eslint-config-next": "^16.4.6",
+        "eslint-config-next": "^16.5.0",
         "tailwindcss": "^4.3.3",
         "typescript": "npm:@typescript/typescript6@^6.0.2"
     },
