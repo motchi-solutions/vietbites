@@ -1,6 +1,6 @@
 # Project context: VietBites website
 
-Read this with [AGENTS.md](AGENTS.md) before every task. This file holds the rules that apply only to this project.
+The shared rules are in [AGENTS.md](AGENTS.md). This file holds the rules that apply only to this project.
 
 ## Project
 
@@ -8,6 +8,12 @@ Read this with [AGENTS.md](AGENTS.md) before every task. This file holds the rul
 - Next.js 16 App Router (Turbopack), React 19, TypeScript, Tailwind CSS. Notion is the read-only CMS. Brevo sends email. Hosted on Vercel. Node 26 (`.nvmrc`).
 - Branch model: develop flow. `develop` deploys to Vercel Preview, `main` to Production.
 - `feature/reservation-demo` is an old, unmerged demo branch. Ask before using or deleting it.
+
+## Website standard
+
+The platform rules every Motchi website shares (hosting, SEO, analytics, forms, variable names):
+
+@docs/agents/website-standard.md
 
 ## Commands
 
