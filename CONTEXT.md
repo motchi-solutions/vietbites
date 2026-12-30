@@ -34,7 +34,7 @@ The platform rules every Motchi website shares (hosting, SEO, analytics, forms, 
 - All menu and platform content lives in Notion (`src/lib/notion`). This repo has no admin tools.
 - `npm run build` needs the Notion database ID variables, plus the Brevo variables for the form. See `.env.example`. CI checks lint and types only. Vercel does the build.
 - Email payloads and templates are in `src/lib/email`. Never send real email while testing.
-- The footer credit links to Motchi with tracking tags: `https://www.motchi.ca/websites?utm_source=<client>&utm_medium=referral&utm_campaign=client-footer`. Keep this format if you change the footer.
+- The footer credit links to Motchi with tracking tags: `https://www.motchi.ca/websites?utm_source=vietbites&utm_medium=referral&utm_campaign=client-footer`. Keep this format if you change the footer.
 
 ## Design skills
 
