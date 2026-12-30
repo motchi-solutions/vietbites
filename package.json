@@ -17,7 +17,7 @@
         "@vercel/analytics": "2.0.1",
         "clsx": "^2.1.1",
         "dotenv": "^18.0.10",
-        "hamburger-react": "^2.5.2",
+        "hamburger-react": "^3.0.0",
         "next": "^16.5.1",
         "node-fetch": "^3.3.2",
         "qrcode.react": "^4.2.0",
