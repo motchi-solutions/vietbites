@@ -1,6 +1,6 @@
 # Project context: VietBites website
 
-Read this with [AGENTS.md](AGENTS.md) before every task. This file holds the rules that apply only to this project.
+The shared rules are in [AGENTS.md](AGENTS.md). This file holds the rules that apply only to this project.
 
 ## Project
 
@@ -8,6 +8,12 @@ Read this with [AGENTS.md](AGENTS.md) before every task. This file holds the rul
 - Next.js 16 App Router (Turbopack), React 19, TypeScript, Tailwind CSS. Notion is the read-only CMS. Brevo sends email. Hosted on Vercel. Node 26 (`.nvmrc`).
 - Branch model: develop flow. `develop` deploys to Vercel Preview, `main` to Production.
 - `feature/reservation-demo` is an old, unmerged demo branch. Ask before using or deleting it.
+
+## Website standard
+
+The platform rules every Motchi website shares (hosting, SEO, analytics, forms, variable names):
+
+@docs/agents/website-standard.md
 
 ## Commands
 
@@ -28,7 +34,7 @@ Read this with [AGENTS.md](AGENTS.md) before every task. This file holds the rul
 - All menu and platform content lives in Notion (`src/lib/notion`). This repo has no admin tools.
 - `npm run build` needs the Notion database ID variables, plus the Brevo variables for the form. See `.env.example`. CI checks lint and types only. Vercel does the build.
 - Email payloads and templates are in `src/lib/email`. Never send real email while testing.
-- The footer credit links to Motchi with tracking tags: `https://www.motchi.ca/websites?utm_source=<client>&utm_medium=referral&utm_campaign=client-footer`. Keep this format if you change the footer.
+- The footer credit links to Motchi with tracking tags: `https://www.motchi.ca/websites?utm_source=vietbites&utm_medium=referral&utm_campaign=client-footer`. Keep this format if you change the footer.
 
 ## Design skills
 

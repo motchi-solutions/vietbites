@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 
 /* Server-side check of a Cloudflare Turnstile token. Every submission must be
    verified here; the widget alone proves nothing. Shared Motchi standard, see
-   AGENTS.md.
+   docs/agents/website-standard.md.
 
    Source: https://developers.cloudflare.com/turnstile/get-started/server-side-validation/
    Tokens last 5 minutes, are single-use and are at most 2048 characters.

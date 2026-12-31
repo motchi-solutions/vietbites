@@ -66,7 +66,11 @@
       "Bash(node .agents/skills/unslop/scripts/snapshot.mjs*)",
       "Bash(node .agents/skills/unslop/scripts/story.mjs*)",
       "Bash(node .claude/skills/unslop/scripts/snapshot.mjs*)",
-      "Bash(node .claude/skills/unslop/scripts/story.mjs*)"
+      "Bash(node .claude/skills/unslop/scripts/story.mjs*)",
+      "Bash(git push *--force*)",
+      "Bash(git push -f*)",
+      "Bash(git push * -f*)",
+      "Bash(gh pr merge *)"
     ]
   },
   "attribution": {

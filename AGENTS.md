@@ -1,31 +1,44 @@
 # Agent instructions
 
+<!-- Maintainers: the master copy is AGENTS.md in the Motchi infrastructure repository. Change it there first, then copy it to the other repositories unchanged. Rules for one repository go in its CONTEXT.md. -->
+
 These are the shared Motchi rules. They are the same in every Motchi repository.
 
-## Read CONTEXT.md first, every time
+## Project rules are in CONTEXT.md
 
-Before any task, read [CONTEXT.md](CONTEXT.md). It holds this project's stack, commands, branches and rules. Read it again at the start of each new task, even in the same session.
+[CONTEXT.md](CONTEXT.md) holds this project's stack, commands, branches and rules. Claude Code loads it with this file. If your tool did not load it, read it before you start.
 
 - CONTEXT.md adds to these rules. If they disagree, CONTEXT.md wins for project detail, but it can never relax a security or secrets rule here.
 - If something you learn about the project should last, put it in CONTEXT.md, not here.
-- If [CONTRIBUTING.md](CONTRIBUTING.md) exists, read it too and follow it.
+- If CONTRIBUTING.md exists, read it before you change files or open a pull request, and follow it.
+- Website repos: see the website standard their CONTEXT.md links.
 
 ## How to respond
 
-Keep replies short, clear and simple. More words is not better.
+This applies to replies, answers to questions and documents (plans, guides, PR text). Keep them simple and straightforward, without losing content. More words is not better.
 
 - **Lead with what matters.** Put problems, blockers and needed fixes first, in one or two lines each. Then the rest.
-- **Plain language.** Short sentences. Common words. No complex grammar, no filler, no jargon unless the reader uses it.
+- **Plain language.** Short sentences. Common words. One idea per sentence. No complex grammar, no filler. Describe what a thing does before you name it; use the technical name only when the reader needs it (to find a file, setting or command).
+- **Simple, not shorter.** Make the wording simpler, not the content smaller. Keep every fact, number, decision and reason.
+- **Use an example when it helps.** For a best practice or a rule, give one short example of doing it right.
 - **Do not narrate.** Do not list every small step you took. Say what changed, what you checked, and what is left.
 - **Keep the details that matter.** Short does not mean vague. Name the file, the command, the error, the number.
 - **Back and forth.** Answer the question asked. If something is unclear, ask one short question instead of guessing at length.
+- **Match the size of the question.** A simple question gets a few lines. No headings or tables unless asked.
+- **Agree first, detail later.** Settle the approach before listing access needs, alternatives, risks or follow-up work. Cover one topic per reply.
+- **End small.** End with at most one question. Do not propose big changes until the approach is agreed.
 - **Be honest.** Say what you verified and what you did not. Never claim a check you did not run.
+
+Example of plain wording:
+
+- Too complex: "The deploy workflow takes a crash-consistent EBS snapshot of the Raft volume, then restores it via run-specific variables on rollback."
+- Plain: "Before an upgrade, the workflow backs up Vault's data disk. A rollback puts that backup back."
 
 "If you can't explain it simply, you don't understand it well enough." (often credited to Einstein). The Feynman technique says the same: explain it as if to a beginner, and where you get stuck is where your understanding is weak. Apply this to every answer. If you need a long paragraph, first make sure you understand the point.
 
 ## Workflow
 
-1. Read CONTEXT.md, then the code and docs that the task touches.
+1. Read the code and docs that the task touches.
 2. Make a short plan. For anything large or risky, share it before you start.
 3. Make the smallest change that solves the task. Follow existing patterns.
 4. Check your work: lint, type check, tests, build (the commands are in CONTEXT.md). For UI, look at it in a browser when you can.
@@ -38,6 +51,7 @@ Keep replies short, clear and simple. More words is not better.
   - **trunk-based** (Motchi Verify repos): `main` is the only long-lived branch. Short-lived branches from `main`. Environments are not branches.
 - Branch names: `feature/<short-name>`, `fix/<short-name>`, `chore/<short-name>`, `hotfix/<short-name>`, `release/<version>`. Add a ticket ID when there is one, for example `feature/MOTCHI-126-runtime-secrets`. Dependabot uses `dependabot/...` on its own. No personal or long-lived extra branches (`dev`, `staging`, `backup/...`).
 - Do not commit, push, open pull requests, merge or deploy unless the user asks.
+- When the user asks you to commit, follow the `/conventional-commit` skill in `.agents/skills/conventional-commit/`. If the repo does not have it, write the message as `type(scope): summary`, for example `fix(ui): correct button alignment`. Make a separate commit for each feature or independent change. Review the staged diff before each commit to confirm it contains only that change.
 - Never force-push or rewrite shared history without explicit approval.
 
 ## Secrets and environment files
@@ -61,8 +75,11 @@ Keep replies short, clear and simple. More words is not better.
 - The dependency tracker is [docs/DEPENDENCIES.md](docs/DEPENDENCIES.md). Refresh it with `node scripts/dependency-inventory.mjs` after any dependency change, unless CONTEXT.md names another command. Fill in the Purpose column for new packages.
 - Before you add a package, check that it is needed, maintained, licensed for our use and has no open advisories. Prefer what the project already uses.
 - Commit lockfiles. Use `npm ci` (or `uv sync --locked`) for clean installs. Do not run `npm audit fix --force` without reviewing what it changes.
-- Pin GitHub Actions to a full commit SHA with a version comment: `uses: actions/checkout@<sha> # v7.0.1`.
+- Pin GitHub Actions to a full commit SHA with a version comment, because a tag can be moved to other code: `uses: actions/checkout@<sha> # v7.0.1`.
 - Dependabot PRs: read the release notes, check the lockfile changed only as expected, run the project checks, and look closely at major versions. Do not merge on a green status alone.
+- Dependabot merges follow the branch model, unless CONTEXT.md says otherwise:
+  - **trunk-based**: combine Dependabot updates into one branch, check them together, then merge that branch into `main` in one go, so `main` gets one clean merge instead of one per update.
+  - **develop flow**: merge Dependabot updates into `develop`. They ship with the next release.
 
 ## Security review
 
@@ -70,31 +87,6 @@ Keep replies short, clear and simple. More words is not better.
 - Run a full audit only when asked, before a launch or major release, or after an incident or major trust-boundary change.
 - Label findings `confirmed`, `needs validation`, `informational` or `rejected`. Verify before calling something a vulnerability.
 - Do not probe live systems to prove a finding. Keep untrusted code isolated: no network, no credentials, scratch-only writes.
-
-## Website standard
-
-Every Motchi website and client website uses the same platform pieces. This keeps sites secure and makes new ones quick to set up. Do not add alternatives (other analytics, captchas, trackers, hosts) without the user's approval. The Motchi Verify apps follow their own architecture and are not covered here.
-
-- **Site URL:** the production origin lives in `src/lib/site.ts` (`site.url`), with business facts (name, address, phone, social links). Use `siteUrl()`, `absoluteUrl()` and `indexingAllowed()` from there; never read a URL from an environment variable. `siteUrl()` gives localhost in development, the branch URL on Vercel Previews and `site.url` in Production. `SITE_URL` is an optional override (for example another local port).
-- **SEO:** every public page sets its own title, description and `alternates.canonical` (never rely on a canonical inherited from the root layout). `metadataBase` comes from `siteUrl()`. Pages are noindex unless `indexingAllowed()` (Vercel Production only). `robots.ts` allows crawling only in Production and disallows APIs and private pages; `sitemap.ts` lists public routes only, without invented `lastModified` or `priority`. Add schema.org JSON-LD for the business through `JsonLd` (`src/components/seo/json-ld.tsx`), using only facts shown on the site. Private, signed-in and admin pages are noindex and disallowed.
-- **Environment variable names:** UPPER_SNAKE_CASE. Use `NEXT_PUBLIC_` only for values the browser must read. Provider credentials keep the provider's prefix (`BREVO_API_KEY`, `TURNSTILE_SECRET_KEY`, `NOTION_TOKEN`). App settings use a feature prefix: `CONTACT_FROM_EMAIL`, `CONTACT_TO_EMAIL`, `CONTACT_CC_EMAIL` for contact forms, `EMAIL_FROM_ADDRESS`/`EMAIL_FROM_NAME` for app email. IDs end in `_ID`; secrets end in `_SECRET`, `_KEY` or `_TOKEN`. Facts the code can know (URLs, address, phone) belong in `src/lib/site.ts`, not in environment variables.
-- **Vercel variable types:** secrets (API keys, tokens, passwords, salts, signing keys) are **Sensitive** in Production and Preview. Configuration (email addresses, names, IDs, hostnames, URLs, postal addresses) is a regular, readable variable. `NEXT_PUBLIC_*` values are public, so never Sensitive. Leave integration-managed variables (`KV_*`) as Vercel creates them. Development cannot hold Sensitive values; use `.env.local`.
-- **Redis:** one shared Upstash store in Vercel Storage (`motchi-contact-limits`), connected to each project that needs it. Code reads `KV_REST_API_URL` and `KV_REST_API_TOKEN`, which Vercel adds on connection, and prefixes every key with the site name (`kamanda:`, `lai:`, `vietbites:`). Hash IPs and emails before using them in keys.
-- **Hosting and CDN:** Vercel. Pages and assets are served from Vercel's global CDN. `main` deploys to Production; `develop` and pull requests deploy to Preview. Domains and host redirects live in Vercel's domain settings, not in `next.config`.
-- **Analytics:** Vercel Web Analytics (`@vercel/analytics`), loaded on Vercel Production only. It is cookie-free and anonymous. Send only the page path plus `utm_*` tags; strip every other query string and fragment, since they can hold personal data. No Google Analytics, tag managers, ad pixels or session replay.
-- **Bot protection:** Cloudflare Turnstile on every public form, with action `contact` (or the form's own action). The server must verify every token with Cloudflare's siteverify API and check `success`, `action` and `hostname`. Never trust the widget alone. No Google reCAPTCHA. Variables: `NEXT_PUBLIC_TURNSTILE_SITE_KEY` (public) and `TURNSTILE_SECRET_KEY` (server only). Cloudflare test keys work for local development.
-- **Security headers:** if the site sets a Content Security Policy, allow `https://challenges.cloudflare.com` for scripts and frames. Vercel Analytics loads from the same origin (`/_vercel/insights`).
-- **Privacy policy:** every site with a form or analytics needs one. It must name Vercel (hosting, CDN and analytics), Cloudflare Turnstile, and each form, email or database provider. Update it in the same change that adds or removes a provider.
-- **Motchi credit:** client footers link to `https://www.motchi.ca/websites?utm_source=<client>&utm_medium=referral&utm_campaign=client-footer` with `rel="noopener"`, not `noreferrer`, so the referrer still shows in Motchi's analytics.
-
-New website checklist:
-
-1. Create the repo with `main` and `develop`, and set the default branch to `develop`.
-2. Copy `AGENTS.md`, `CLAUDE.md`, `.gitignore`, `.claude/settings.json`, `.github/dependabot.yml`, `.github/workflows/ci.yml`, `scripts/`, `.agents/skills/` and `skills-lock.json` from an existing site. Write a new `CONTEXT.md` and a `.env.example` in motchi-website's format: every variable the code reads, placeholders only, and where each is set (local, Preview, Production).
-3. Import the repo into Vercel with the production branch set to `main`. Enable Web Analytics in the project's Analytics tab.
-4. Create a Turnstile widget in Cloudflare for the production and preview hostnames. Set the two Turnstile variables in Vercel.
-5. Add the privacy policy and the Motchi credit link.
-6. Run `node scripts/dependency-inventory.mjs` and `node scripts/skill-inventory.mjs`.
 
 ## Writing style in files
 

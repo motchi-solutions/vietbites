@@ -4,7 +4,8 @@
 
    Runs only on Vercel Production (VERCEL_ENV is set by Vercel), so local
    development and previews send nothing. The privacy policy describes this;
-   keep them in step. Shared Motchi standard: see AGENTS.md. */
+   keep them in step. Shared Motchi standard: see
+   docs/agents/website-standard.md. */
 export function analyticsEnabled(
   environment: string | undefined = process.env.VERCEL_ENV,
 ): boolean {

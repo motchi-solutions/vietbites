@@ -1,7 +1,8 @@
 "use client";
 
 /* Cloudflare Turnstile for forms that need a token at submit time.
-   Shared Motchi standard, see AGENTS.md.
+   Shared Motchi standard, see
+   docs/agents/website-standard.md.
 
    The widget runs invisibly ("interaction-only") and shows a checkbox in the
    container only when Cloudflare is unsure about the visitor. getToken()

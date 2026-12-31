@@ -1,5 +1,6 @@
-/* Site identity and business details. Shared Motchi standard (AGENTS.md,
-   "Website standard"). Business facts live here, not in environment variables. */
+/* Site identity and business details. Shared Motchi standard
+   (docs/agents/website-standard.md). Business facts live here, not in
+   environment variables. */
 export const site = {
     name: "VietBites",
     /** Production origin. vietbites.ca redirects here. */
@@ -33,7 +34,8 @@ export const twitterDefaults = {
     images: ["/twitter-image.png"],
 };
 
-/* Site URLs and indexing. Shared Motchi standard (AGENTS.md, "Website standard").
+/* Site URLs and indexing. Shared Motchi standard
+   (docs/agents/website-standard.md).
 
    The production origin is set in site.url, so no environment variable is
    needed. SITE_URL (server-only, optional) overrides it, for example for
